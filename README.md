@@ -35,8 +35,15 @@ andon-cloudflare  andon-railway     andon-vercel        andon-neon     andon-pos
 |---|---|---|
 | [`andon-cloud-core`](crates/andon-cloud-core) | Shared traits, `PlanDiff`, `SecretString`, `HttpTransport`, pagination, `CloudError` | Core definitions |
 | [`andon-cloudflare`](crates/andon-cloudflare) | Full Cloudflare v4 API: Zones, DNS, DNSSEC, Custom Hostnames (SSL for SaaS), Workers, Routes, Crons, Secrets, KV, R2, D1, Queues, Hyperdrive, Durable Objects, Pages, WAF/Rulesets, Turnstile, Zero Trust, Accounts, Quotas, Email Routing, AI Gateway, Vectorize + raw v4 client | `DnsProvider`, `CustomDomainProvider`, `DeployProvider`, `EnvSecretProvider`, `TelemetryProvider`, `DatabaseProvider` |
-
-*(Additional crates — `andon-railway`, `andon-vercel`, `andon-neon`, `andon-supabase`, `andon-posthog`, `andon-sentry`, `andon-fly`, `andon-render`, `andon-aws` — are added in the same workspace.)*
+| [`andon-railway`](crates/andon-railway) | Railway GraphQL v2 API: projects, services, deployments, rollbacks, variables, deployment logs | `DeployProvider`, `EnvSecretProvider`, `TelemetryProvider` |
+| [`andon-vercel`](crates/andon-vercel) | Vercel REST v9/v13 API: projects, deployments, rollbacks, domains, DNS, env vars | `DnsProvider`, `CustomDomainProvider`, `DeployProvider`, `EnvSecretProvider` |
+| [`andon-neon`](crates/andon-neon) | Neon Serverless Postgres API v2: projects, branches, databases | `DatabaseProvider` |
+| [`andon-supabase`](crates/andon-supabase) | Supabase Management API v1: projects, branches, Edge Function secrets | `DatabaseProvider`, `EnvSecretProvider` |
+| [`andon-posthog`](crates/andon-posthog) | PostHog REST & HogQL API: `$exception` error tracking issues, issue resolution, HogQL analytics | `TelemetryProvider` |
+| [`andon-sentry`](crates/andon-sentry) | Sentry REST API v0: organizations, unresolved issues, issue status transitions | `TelemetryProvider` |
+| [`andon-fly`](crates/andon-fly) | Fly.io Machines API v1: apps, machines, restarts, secrets | `DeployProvider`, `EnvSecretProvider` |
+| [`andon-render`](crates/andon-render) | Render REST API v1: services, deploys, rollbacks, custom domains, env vars, managed Postgres | `CustomDomainProvider`, `DeployProvider`, `EnvSecretProvider`, `DatabaseProvider` |
+| [`andon-aws`](crates/andon-aws) | Lightweight pure-Rust AWS SigV4 client: STS identity & Route53 DNS + generic SigV4 transport | `DnsProvider` |
 
 ## Quickstart (Cloudflare + L1 Dry-Run DNS Diff)
 

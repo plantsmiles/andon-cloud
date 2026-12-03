@@ -1,0 +1,26 @@
+[package]
+name = "andon-render"
+description = "Idiomatic Rust SDK for the Render REST API v1 implementing andon-cloud-core CustomDomainProvider, DeployProvider, EnvSecretProvider, and DatabaseProvider."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+andon-cloud-core.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wiremock.workspace = true

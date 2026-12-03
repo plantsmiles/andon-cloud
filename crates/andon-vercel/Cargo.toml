@@ -1,0 +1,27 @@
+[package]
+name = "andon-vercel"
+description = "Idiomatic Rust SDK for the Vercel REST API implementing andon-cloud-core DnsProvider, CustomDomainProvider, DeployProvider, and EnvSecretProvider."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+andon-cloud-core.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wiremock.workspace = true

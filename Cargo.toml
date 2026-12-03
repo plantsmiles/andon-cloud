@@ -3,6 +3,15 @@ resolver = "2"
 members = [
     "crates/andon-cloud-core",
     "crates/andon-cloudflare",
+    "crates/andon-railway",
+    "crates/andon-vercel",
+    "crates/andon-neon",
+    "crates/andon-supabase",
+    "crates/andon-posthog",
+    "crates/andon-sentry",
+    "crates/andon-fly",
+    "crates/andon-render",
+    "crates/andon-aws",
 ]
 
 [workspace.package]
