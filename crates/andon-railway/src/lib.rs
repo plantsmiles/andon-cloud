@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
     ApplyOutcome, BlastRadius, ChangeOp, CloudError, CloudProvider, DeployProvider, DeployStatus,
     Deployment, DeploymentTrigger, EnvScope, EnvSecretProvider, EnvVar, EnvVarInput, ErrorIssue,
@@ -101,17 +102,10 @@ impl RailwayClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let body = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: body });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: body,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, "graphql", &body));
         }
         let parsed: GraphQlResponse = serde_json::from_str(&body)?;
         if !parsed.errors.is_empty() {
@@ -419,5 +413,47 @@ mod tests {
         let deps = client.list_deployments("svc-1", PageRequest::default()).await.unwrap();
         assert_eq!(deps.items.len(), 1);
         assert_eq!(deps.items[0].status, DeployStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn railway_env_redaction_logs_rollback_and_rate_limit_work() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": {
+                    "variables": { "EXISTING": "hidden" },
+                    "variableCollectionUpsert": true,
+                    "deploymentRollback": true,
+                    "deploymentLogs": [{ "message": "booted", "severity": "info", "timestamp": "2026-12-04T12:00:00Z" }]
+                }
+            })))
+            .up_to_n_times(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "5").set_body_string("slow down"))
+            .mount(&server)
+            .await;
+
+        let client = RailwayClient::with_transport(
+            SecretString::new("rw-tok"),
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_endpoint(server.uri());
+
+        let desired = vec![EnvVarInput {
+            key: "EXISTING".into(),
+            scope: EnvScope::Production,
+            is_secret: true,
+            value: SecretString::new("railway-super-secret"),
+        }];
+        let plan = client.plan_env_sync("prj-1", &desired).await.unwrap();
+        assert_eq!(plan.changes[0].op, ChangeOp::Update);
+        assert!(!serde_json::to_string(&plan).unwrap().contains("railway-super-secret"));
+        assert_eq!(client.apply_env_sync("prj-1", &desired).await.unwrap().applied, 1);
+        assert_eq!(client.rollback_deployment("svc-1", "dep-0").await.unwrap().previous_id, "dep-0");
+        assert_eq!(client.fetch_logs("dep-1", 10).await.unwrap().len(), 1);
+        assert!(matches!(client.health_check().await.unwrap_err(), CloudError::RateLimited { .. }));
     }
 }

@@ -6,8 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
-    ApplyOutcome, BlastRadius, ChangeOp, CloudError, CloudProvider, CustomDomainProvider,
+    ApplyOutcome, BlastRadius, ChangeOp, CloudProvider, CustomDomainProvider,
     CustomHostname, CustomHostnameInput, CustomHostnameStatus, DatabaseBranch, DatabaseInstance,
     DatabaseProvider, DeployProvider, DeployStatus, Deployment, DeploymentTrigger, EnvScope,
     EnvSecretProvider, EnvVar, EnvVarInput, HttpTransport, Page, PageRequest, PlanDiff,
@@ -74,17 +75,10 @@ impl RenderClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let text = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: text });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: text,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, path, &text));
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);
@@ -165,17 +159,34 @@ impl CustomDomainProvider for RenderClient {
         scope: &str,
         input: &CustomHostnameInput,
     ) -> Result<PlanDiff> {
+        let existing = self.list_custom_hostnames(scope, PageRequest::default()).await?.items;
         let mut plan = PlanDiff::new(PROVIDER_ID, scope);
-        plan.push(PlannedChange {
-            op: ChangeOp::Create,
-            resource_kind: "render_custom_domain".into(),
-            resource_name: input.hostname.clone(),
-            existing_id: None,
-            blast_radius: BlastRadius::Medium,
-            summary: format!("attach custom domain {} to Render service {scope}", input.hostname),
-            before: None,
-            after: Some(serde_json::to_value(input)?),
-        });
+        if let Some(cur) = existing
+            .iter()
+            .find(|d| d.hostname.eq_ignore_ascii_case(&input.hostname))
+        {
+            plan.push(PlannedChange {
+                op: ChangeOp::NoOp,
+                resource_kind: "render_custom_domain".into(),
+                resource_name: input.hostname.clone(),
+                existing_id: Some(cur.id.clone()),
+                blast_radius: BlastRadius::ReadOnly,
+                summary: "custom domain already attached".into(),
+                before: None,
+                after: None,
+            });
+        } else {
+            plan.push(PlannedChange {
+                op: ChangeOp::Create,
+                resource_kind: "render_custom_domain".into(),
+                resource_name: input.hostname.clone(),
+                existing_id: None,
+                blast_radius: BlastRadius::Medium,
+                summary: format!("attach custom domain {} to Render service {scope}", input.hostname),
+                before: None,
+                after: Some(serde_json::to_value(input)?),
+            });
+        }
         Ok(plan)
     }
 
@@ -407,5 +418,69 @@ mod tests {
 
         let deps = client.list_deployments("srv-1", PageRequest::default()).await.unwrap();
         assert_eq!(deps.items[0].status, DeployStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn render_custom_domains_env_secrets_postgres_and_errors_work() {
+        use andon_cloud_core::CloudError;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/services/srv-1/custom-domains"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "customDomain": { "id": "cd-1", "name": "app.example.test", "verificationStatus": "verified" } }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/services/srv-1/env-vars"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "envVar": { "key": "DB_URL" } }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/postgres"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "postgres": { "id": "pg-1", "name": "prod-pg", "region": "oregon", "status": "available" } }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/owners"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+
+        let client = RenderClient::with_transport(
+            SecretString::new("rnd-key"),
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_base_url(server.uri());
+
+        let dom_plan = client
+            .plan_add_custom_hostname(
+                "srv-1",
+                &CustomHostnameInput { hostname: "app.example.test".into(), custom_origin_server: None },
+            )
+            .await
+            .unwrap();
+        assert!(dom_plan.is_empty());
+
+        let env_plan = client
+            .plan_env_sync(
+                "srv-1",
+                &[EnvVarInput {
+                    key: "DB_URL".into(),
+                    scope: EnvScope::Production,
+                    is_secret: true,
+                    value: SecretString::new("secret-render-db"),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(!serde_json::to_string(&env_plan).unwrap().contains("secret-render-db"));
+        assert_eq!(client.list_databases("").await.unwrap()[0].name, "prod-pg");
+        assert!(matches!(client.health_check().await.unwrap_err(), CloudError::NotFound { .. }));
     }
 }

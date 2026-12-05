@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
     ApplyOutcome, BlastRadius, ChangeOp, CloudError, CloudProvider, DeployProvider, DeployStatus,
     Deployment, DeploymentTrigger, EnvScope, EnvSecretProvider, EnvVar, EnvVarInput, HttpTransport,
@@ -80,17 +81,10 @@ impl FlyClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let text = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: text });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: text,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, path, &text));
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);
@@ -291,5 +285,57 @@ mod tests {
 
         let deps = client.list_deployments("api", PageRequest::default()).await.unwrap();
         assert_eq!(deps.items[0].status, DeployStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn fly_secrets_redaction_restart_and_errors_work() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/apps/api/secrets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "name": "TOKEN" }])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/apps/api/secrets/TOKEN/type/raw"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/apps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "total_apps": 2 })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/apps/missing/machines"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("app not found"))
+            .mount(&server)
+            .await;
+
+        let client = FlyClient::with_transport(
+            SecretString::new("fly-tok"),
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_base_url(server.uri());
+
+        assert!(client.health_check().await.unwrap().healthy);
+        let desired = vec![EnvVarInput {
+            key: "TOKEN".into(),
+            scope: EnvScope::Production,
+            is_secret: true,
+            value: SecretString::new("fly-secret-value"),
+        }];
+        let plan = client.plan_env_sync("api", &desired).await.unwrap();
+        assert_eq!(plan.changes[0].op, ChangeOp::Update);
+        assert!(!serde_json::to_string(&plan).unwrap().contains("fly-secret-value"));
+        assert_eq!(client.apply_env_sync("api", &desired).await.unwrap().applied, 1);
+        assert!(matches!(
+            client.rollback_deployment("api", "m-1").await.unwrap_err(),
+            CloudError::Unsupported { .. }
+        ));
+        assert!(matches!(
+            client.list_deployments("missing", PageRequest::default()).await.unwrap_err(),
+            CloudError::NotFound { .. }
+        ));
     }
 }

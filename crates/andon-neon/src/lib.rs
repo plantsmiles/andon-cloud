@@ -5,8 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
-    CloudError, CloudProvider, DatabaseBranch, DatabaseInstance, DatabaseProvider, HttpTransport,
+    CloudProvider, DatabaseBranch, DatabaseInstance, DatabaseProvider, HttpTransport,
     ProviderCapabilities, ProviderHealth, Result, SecretString, TransportConfig,
 };
 use async_trait::async_trait;
@@ -80,17 +81,10 @@ impl NeonClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let text = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: text });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: text,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, path, &text));
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -210,5 +204,33 @@ mod tests {
         assert_eq!(dbs[0].name, "prod-db");
         let branches = client.list_branches("neon-1").await.unwrap();
         assert!(branches[0].is_primary);
+        assert!(client.health_check().await.unwrap().healthy);
+    }
+
+    #[tokio::test]
+    async fn neon_create_branch_and_not_found_error() {
+        use andon_cloud_core::CloudError;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/projects/neon-1/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "branch": { "id": "br-2" } })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/projects/missing/branches"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+
+        let client = NeonClient::with_transport(
+            SecretString::new("neon-key"),
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_base_url(server.uri());
+
+        let created = client.create_branch("neon-1", "pr-42").await.unwrap();
+        assert_eq!(created["branch"]["id"], "br-2");
+        assert!(matches!(client.list_branches("missing").await.unwrap_err(), CloudError::NotFound { .. }));
     }
 }

@@ -4,10 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
     ApplyOutcome, BlastRadius, ChangeOp, CloudError, CloudProvider, DnsProvider, DnsRecord,
     DnsRecordInput, DnsRecordType, HttpTransport, Page, PageRequest, PlanDiff, PlannedChange,
-    ProviderCapabilities, ProviderHealth, Result, SecretString, TransportConfig,
+    ProviderCapabilities, ProviderHealth, Result, RollbackHandle, SecretString, TransportConfig,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -113,17 +114,10 @@ impl AwsClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let text = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: text });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: text,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, url_str, &text));
         }
         Ok(text)
     }
@@ -216,6 +210,14 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
@@ -344,10 +346,17 @@ impl DnsProvider for AwsClient {
     }
 
     async fn apply_dns_plan(&self, zone_id: &str, plan: &PlanDiff) -> Result<ApplyOutcome> {
+        if plan.provider != PROVIDER_ID {
+            return Err(CloudError::InvalidInput(format!(
+                "refusing to apply '{}' plan with '{PROVIDER_ID}' client",
+                plan.provider
+            )));
+        }
         let mut changes_xml = String::new();
         let mut applied = 0usize;
         let mut skipped = 0usize;
         let mut ids = Vec::new();
+        let mut rollbacks = Vec::new();
         for c in &plan.changes {
             match c.op {
                 ChangeOp::NoOp => skipped += 1,
@@ -360,14 +369,38 @@ impl DnsProvider for AwsClient {
                     let _ = write!(
                         changes_xml,
                         "<Change><Action>UPSERT</Action><ResourceRecordSet><Name>{}.</Name><Type>{}</Type><TTL>{ttl}</TTL><ResourceRecords><ResourceRecord><Value>{}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change>",
-                        input.name.trim_end_matches('.'),
-                        input.record_type.as_str(),
-                        input.content
+                        xml_escape(input.name.trim_end_matches('.')),
+                        xml_escape(input.record_type.as_str()),
+                        xml_escape(&input.content)
                     );
-                    ids.push(format!("{}:{}", input.record_type.as_str(), input.name));
+                    let rec_id = format!("{}:{}", input.record_type.as_str(), input.name);
+                    if c.op == ChangeOp::Update {
+                        rollbacks.push(RollbackHandle {
+                            provider: PROVIDER_ID.into(),
+                            target: zone_id.into(),
+                            previous_id: c.existing_id.clone().unwrap_or_else(|| rec_id.clone()),
+                            description: format!("Restore prior Route53 RRset {}", c.resource_name),
+                        });
+                    }
+                    ids.push(rec_id);
                     applied += 1;
                 }
-                ChangeOp::Delete => {}
+                ChangeOp::Delete => {
+                    let before = c.before.as_ref().ok_or_else(|| {
+                        CloudError::InvalidInput("Route53 planned delete missing `before` snapshot".into())
+                    })?;
+                    let existing: DnsRecord = serde_json::from_value(before.clone())?;
+                    let _ = write!(
+                        changes_xml,
+                        "<Change><Action>DELETE</Action><ResourceRecordSet><Name>{}.</Name><Type>{}</Type><TTL>{}</TTL><ResourceRecords><ResourceRecord><Value>{}</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change>",
+                        xml_escape(existing.name.trim_end_matches('.')),
+                        xml_escape(existing.record_type.as_str()),
+                        existing.ttl,
+                        xml_escape(&existing.content)
+                    );
+                    ids.push(existing.id);
+                    applied += 1;
+                }
             }
         }
         if applied > 0 {
@@ -384,7 +417,7 @@ impl DnsProvider for AwsClient {
             applied,
             skipped,
             resource_ids: ids,
-            rollbacks: Vec::new(),
+            rollbacks,
         })
     }
 }
@@ -436,5 +469,79 @@ mod tests {
         let page = client.list_dns_records("Z123", PageRequest::default()).await.unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].name, "api.example.test");
+    }
+
+    #[tokio::test]
+    async fn aws_route53_plan_and_apply_upsert_delete_and_xml_escape() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2013-04-01/hostedzone/Z123/rrset"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>api.example.test.</Name><Type>A</Type><TTL>300</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.1</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/2013-04-01/hostedzone/Z123/rrset"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<ChangeResourceRecordSetsResponse/>"))
+            .mount(&server)
+            .await;
+
+        let client = AwsClient::with_transport(
+            "us-east-1",
+            AwsCredentials {
+                access_key_id: "AKIAEXAMPLE".into(),
+                secret_access_key: SecretString::new("secret-key-example"),
+                session_token: None,
+            },
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_route53_endpoint(server.uri());
+
+        let mut plan = client
+            .plan_dns_sync(
+                "Z123",
+                &[DnsRecordInput {
+                    name: "api.example.test".into(),
+                    record_type: DnsRecordType::A,
+                    content: "192.0.2.9".into(),
+                    ttl: Some(300),
+                    proxied: None,
+                    priority: None,
+                    comment: None,
+                }],
+            )
+            .await
+            .unwrap();
+        plan.push(PlannedChange {
+            op: ChangeOp::Delete,
+            resource_kind: "route53_rrset".into(),
+            resource_name: "TXT legacy.example.test".into(),
+            existing_id: Some("TXT:legacy.example.test".into()),
+            blast_radius: BlastRadius::Destructive,
+            summary: "delete legacy".into(),
+            before: Some(serde_json::to_value(DnsRecord {
+                id: "TXT:legacy.example.test".into(),
+                zone_id: "Z123".into(),
+                name: "legacy.example.test".into(),
+                record_type: DnsRecordType::Txt,
+                content: "a&b".into(),
+                ttl: 300,
+                proxied: false,
+                priority: None,
+                comment: None,
+            }).unwrap()),
+            after: None,
+        });
+
+        let outcome = client.apply_dns_plan("Z123", &plan).await.unwrap();
+        assert_eq!(outcome.applied, 2);
+        assert_eq!(outcome.rollbacks.len(), 1);
+        let reqs = server.received_requests().await.unwrap();
+        let body = String::from_utf8_lossy(&reqs[1].body);
+        assert!(body.contains("<Action>UPSERT</Action>"));
+        assert!(body.contains("<Action>DELETE</Action>"));
+        assert!(body.contains("a&amp;b"));
     }
 }

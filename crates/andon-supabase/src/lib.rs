@@ -5,11 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
-    ApplyOutcome, BlastRadius, ChangeOp, CloudError, CloudProvider, DatabaseBranch,
-    DatabaseInstance, DatabaseProvider, EnvScope, EnvSecretProvider, EnvVar, EnvVarInput,
-    HttpTransport, PlanDiff, PlannedChange, ProviderCapabilities, ProviderHealth, Result,
-    SecretString, TransportConfig,
+    ApplyOutcome, BlastRadius, ChangeOp, CloudProvider, DatabaseBranch, DatabaseInstance,
+    DatabaseProvider, EnvScope, EnvSecretProvider, EnvVar, EnvVarInput, HttpTransport, PlanDiff,
+    PlannedChange, ProviderCapabilities, ProviderHealth, Result, SecretString, TransportConfig,
 };
 use async_trait::async_trait;
 use reqwest::Method;
@@ -70,17 +70,10 @@ impl SupabaseClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let text = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: text });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: text,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, path, &text));
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);
@@ -262,5 +255,52 @@ mod tests {
         let vars = client.list_env_vars("sb-1", &EnvScope::Production).await.unwrap();
         assert_eq!(vars[0].key, "OPENAI_API_KEY");
         assert!(vars[0].plain_value.is_none());
+    }
+
+    #[tokio::test]
+    async fn supabase_branches_secret_sync_and_auth_error() {
+        use andon_cloud_core::CloudError;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/projects/sb-1/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "id": "b-1", "name": "main", "is_default": true }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/projects/sb-1/secrets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "name": "OPENAI_API_KEY" }])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/projects/sb-1/secrets"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/projects"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+            .mount(&server)
+            .await;
+
+        let client = SupabaseClient::with_transport(
+            SecretString::new("sbp-tok"),
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_base_url(server.uri());
+
+        assert!(client.list_branches("sb-1").await.unwrap()[0].is_primary);
+        let desired = vec![EnvVarInput {
+            key: "OPENAI_API_KEY".into(),
+            scope: EnvScope::Production,
+            is_secret: true,
+            value: SecretString::new("sk-supabase-secret"),
+        }];
+        let plan = client.plan_env_sync("sb-1", &desired).await.unwrap();
+        assert!(!serde_json::to_string(&plan).unwrap().contains("sk-supabase-secret"));
+        assert_eq!(client.apply_env_sync("sb-1", &desired).await.unwrap().applied, 1);
+        assert!(matches!(client.health_check().await.unwrap_err(), CloudError::Auth { .. }));
     }
 }

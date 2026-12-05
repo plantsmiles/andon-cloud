@@ -6,8 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
-    CloudError, CloudProvider, ErrorIssue, HttpTransport, IssueSeverity, IssueStatus, LogEntry,
+    CloudProvider, ErrorIssue, HttpTransport, IssueSeverity, IssueStatus, LogEntry,
     ProviderCapabilities, ProviderHealth, QuotaUsage, Result, SecretString, TelemetryProvider,
     TransportConfig,
 };
@@ -69,17 +70,10 @@ impl PostHogClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let text = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: text });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: text,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, path, &text));
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -227,5 +221,37 @@ mod tests {
         assert_eq!(issues[0].id, "iss-99");
         assert_eq!(issues[0].occurrences, 14);
         assert_eq!(issues[0].severity, IssueSeverity::High);
+    }
+
+    #[tokio::test]
+    async fn posthog_health_issue_resolution_and_errors() {
+        use andon_cloud_core::CloudError;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/users/@me/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "uuid": "u-42" })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/api/environments/42/error_tracking/issues/iss-99/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "resolved" })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/environments/42/error_tracking/issues/missing/"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+
+        let client = PostHogClient::with_transport(
+            SecretString::new("phx-key"),
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_base_url(server.uri());
+
+        assert!(client.health_check().await.unwrap().healthy);
+        assert_eq!(client.set_issue_status("42", "iss-99", "resolved").await.unwrap()["status"], "resolved");
+        assert!(matches!(client.get_error_issue("42", "missing").await.unwrap_err(), CloudError::NotFound { .. }));
     }
 }

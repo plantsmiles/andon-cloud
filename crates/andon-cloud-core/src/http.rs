@@ -181,6 +181,33 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     raw.parse::<u64>().ok().map(Duration::from_secs)
 }
 
+/// Map a non-2xx HTTP status code into a structured [`CloudError`] (`Auth`, `NotFound`,
+/// `Conflict`, `RateLimited`, or generic `Api`).
+pub fn map_http_status_error(
+    provider: &'static str,
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    resource: &str,
+    body: &str,
+) -> CloudError {
+    let snippet: String = body.chars().take(240).collect();
+    let msg = if snippet.is_empty() { status.to_string() } else { snippet };
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            CloudError::Auth { provider, message: msg }
+        }
+        StatusCode::NOT_FOUND => CloudError::NotFound {
+            provider,
+            resource: if resource.is_empty() { msg } else { format!("{resource}: {msg}") },
+        },
+        StatusCode::CONFLICT => CloudError::Conflict { provider, message: msg },
+        StatusCode::TOO_MANY_REQUESTS => {
+            CloudError::RateLimited { provider, retry_after, message: msg }
+        }
+        _ => CloudError::Api { provider, status: status.as_u16(), code: None, message: msg },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

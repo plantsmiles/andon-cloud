@@ -5,8 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
-    CloudError, CloudProvider, ErrorIssue, HttpTransport, IssueSeverity, IssueStatus, LogEntry,
+    CloudProvider, ErrorIssue, HttpTransport, IssueSeverity, IssueStatus, LogEntry,
     ProviderCapabilities, ProviderHealth, QuotaUsage, Result, SecretString, TelemetryProvider,
     TransportConfig,
 };
@@ -74,17 +75,10 @@ impl SentryClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let text = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: text });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: text,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, path, &text));
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -218,5 +212,38 @@ mod tests {
         let issues = client.list_error_issues("api", 10).await.unwrap();
         assert_eq!(issues[0].severity, IssueSeverity::Critical);
         assert_eq!(issues[0].occurrences, 23);
+    }
+
+    #[tokio::test]
+    async fn sentry_health_resolution_and_rate_limit_work() {
+        use andon_cloud_core::CloudError;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/organizations/acme/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "slug": "acme" })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/organizations/acme/issues/1001/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "resolved" })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/organizations/acme/issues/9999/"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "2").set_body_string("rate limited"))
+            .mount(&server)
+            .await;
+
+        let client = SentryClient::with_transport(
+            "acme",
+            SecretString::new("sntryu-tok"),
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_base_url(server.uri());
+
+        assert!(client.health_check().await.unwrap().healthy);
+        assert_eq!(client.set_issue_status("1001", "resolved").await.unwrap()["status"], "resolved");
+        assert!(matches!(client.set_issue_status("9999", "resolved").await.unwrap_err(), CloudError::RateLimited { .. }));
     }
 }

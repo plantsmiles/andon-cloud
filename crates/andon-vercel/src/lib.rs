@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use andon_cloud_core::http::{map_http_status_error, parse_retry_after};
 use andon_cloud_core::{
     ApplyOutcome, BlastRadius, ChangeOp, CloudError, CloudProvider, CustomDomainProvider,
     CustomHostname, CustomHostnameInput, CustomHostnameStatus, DeployProvider, DeployStatus,
@@ -105,20 +106,13 @@ impl VercelClient {
             })
             .await?;
         let status = resp.status();
+        let retry_after = parse_retry_after(resp.headers());
         let text = resp.text().await?;
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(CloudError::Auth { provider: PROVIDER_ID, message: text });
-        }
-        if status.as_u16() == 404 {
-            return Err(CloudError::NotFound { provider: PROVIDER_ID, resource: path.into() });
-        }
         if !status.is_success() {
-            return Err(CloudError::Api {
-                provider: PROVIDER_ID,
-                status: status.as_u16(),
-                code: None,
-                message: text,
-            });
+            return Err(map_http_status_error(PROVIDER_ID, status, retry_after, path, &text));
+        }
+        if text.trim().is_empty() {
+            return Ok(serde_json::from_str("null")?);
         }
         Ok(serde_json::from_str(&text)?)
     }
@@ -232,15 +226,22 @@ impl DnsProvider for VercelClient {
     }
 
     async fn apply_dns_plan(&self, zone_id: &str, plan: &PlanDiff) -> Result<ApplyOutcome> {
+        if plan.provider != PROVIDER_ID {
+            return Err(CloudError::InvalidInput(format!(
+                "refusing to apply '{}' plan with '{PROVIDER_ID}' client",
+                plan.provider
+            )));
+        }
         let mut applied = 0usize;
         let mut skipped = 0usize;
         let mut ids = Vec::new();
+        let mut rollbacks = Vec::new();
         for c in &plan.changes {
             match c.op {
                 ChangeOp::NoOp => skipped += 1,
-                ChangeOp::Create | ChangeOp::Update => {
+                ChangeOp::Create => {
                     let after = c.after.as_ref().ok_or_else(|| {
-                        CloudError::InvalidInput("planned Vercel DNS change missing payload".into())
+                        CloudError::InvalidInput("planned Vercel DNS create missing payload".into())
                     })?;
                     let input: DnsRecordInput = serde_json::from_value(after.clone())?;
                     let body = json!({
@@ -255,6 +256,32 @@ impl DnsProvider for VercelClient {
                     if let Some(uid) = res.get("uid").and_then(Value::as_str) {
                         ids.push(uid.to_string());
                     }
+                    applied += 1;
+                }
+                ChangeOp::Update => {
+                    let id = c.existing_id.as_deref().ok_or_else(|| {
+                        CloudError::InvalidInput("planned Vercel DNS update missing `existing_id`".into())
+                    })?;
+                    let after = c.after.as_ref().ok_or_else(|| {
+                        CloudError::InvalidInput("planned Vercel DNS update missing payload".into())
+                    })?;
+                    let input: DnsRecordInput = serde_json::from_value(after.clone())?;
+                    let body = json!({
+                        "name": input.name,
+                        "type": input.record_type.as_str(),
+                        "value": input.content,
+                        "ttl": input.ttl.unwrap_or(60),
+                    });
+                    let _: Value = self
+                        .request(Method::PATCH, &format!("v1/domains/records/{id}"), &[], Some(&body))
+                        .await?;
+                    ids.push(id.to_string());
+                    rollbacks.push(RollbackHandle {
+                        provider: PROVIDER_ID.into(),
+                        target: zone_id.into(),
+                        previous_id: id.to_string(),
+                        description: format!("Restore prior Vercel DNS record {}", c.resource_name),
+                    });
                     applied += 1;
                 }
                 ChangeOp::Delete => {
@@ -273,7 +300,7 @@ impl DnsProvider for VercelClient {
             applied,
             skipped,
             resource_ids: ids,
-            rollbacks: Vec::new(),
+            rollbacks,
         })
     }
 }
@@ -313,17 +340,34 @@ impl CustomDomainProvider for VercelClient {
         scope: &str,
         input: &CustomHostnameInput,
     ) -> Result<PlanDiff> {
+        let existing = self.list_custom_hostnames(scope, PageRequest::default()).await?.items;
         let mut plan = PlanDiff::new(PROVIDER_ID, scope);
-        plan.push(PlannedChange {
-            op: ChangeOp::Create,
-            resource_kind: "vercel_domain".into(),
-            resource_name: input.hostname.clone(),
-            existing_id: None,
-            blast_radius: BlastRadius::Medium,
-            summary: format!("attach domain {} to Vercel project {scope}", input.hostname),
-            before: None,
-            after: Some(serde_json::to_value(input)?),
-        });
+        if let Some(cur) = existing
+            .iter()
+            .find(|d| d.hostname.eq_ignore_ascii_case(&input.hostname))
+        {
+            plan.push(PlannedChange {
+                op: ChangeOp::NoOp,
+                resource_kind: "vercel_domain".into(),
+                resource_name: input.hostname.clone(),
+                existing_id: Some(cur.id.clone()),
+                blast_radius: BlastRadius::ReadOnly,
+                summary: "custom domain already attached".into(),
+                before: None,
+                after: None,
+            });
+        } else {
+            plan.push(PlannedChange {
+                op: ChangeOp::Create,
+                resource_kind: "vercel_domain".into(),
+                resource_name: input.hostname.clone(),
+                existing_id: None,
+                blast_radius: BlastRadius::Medium,
+                summary: format!("attach domain {} to Vercel project {scope}", input.hostname),
+                before: None,
+                after: Some(serde_json::to_value(input)?),
+            });
+        }
         Ok(plan)
     }
 
@@ -555,5 +599,92 @@ mod tests {
         assert!(client.health_check().await.unwrap().healthy);
         let deps = client.list_deployments("prj-1", PageRequest::default()).await.unwrap();
         assert_eq!(deps.items[0].status, DeployStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn vercel_dns_update_uses_patch_and_custom_domain_plan_dedupes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v4/domains/example.test/records"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "records": [{ "id": "rec-1", "name": "app", "type": "CNAME", "value": "old.vercel-dns.com", "ttl": 60 }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/v1/domains/records/rec-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "rec-1" })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v9/projects/prj-1/domains"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "domains": [{ "name": "app.example.test", "verified": true }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v9/projects/prj-1/env"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "envs": [{ "key": "API_KEY", "type": "encrypted" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v9/projects/prj-1/rollback/dpl-0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        let client = VercelClient::with_transport(
+            SecretString::new("v-tok"),
+            TransportConfig { retry: RetryPolicy::none(), ..Default::default() },
+        )
+        .unwrap()
+        .with_base_url(server.uri());
+
+        let plan = client
+            .plan_dns_sync(
+                "example.test",
+                &[DnsRecordInput {
+                    name: "app".into(),
+                    record_type: DnsRecordType::Cname,
+                    content: "cname.vercel-dns.com".into(),
+                    ttl: Some(60),
+                    proxied: None,
+                    priority: None,
+                    comment: None,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.changes[0].op, ChangeOp::Update);
+        let outcome = client.apply_dns_plan("example.test", &plan).await.unwrap();
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(outcome.rollbacks.len(), 1);
+
+        let dom_plan = client
+            .plan_add_custom_hostname(
+                "prj-1",
+                &CustomHostnameInput { hostname: "app.example.test".into(), custom_origin_server: None },
+            )
+            .await
+            .unwrap();
+        assert!(dom_plan.is_empty());
+
+        let env_plan = client
+            .plan_env_sync(
+                "prj-1",
+                &[EnvVarInput {
+                    key: "API_KEY".into(),
+                    scope: EnvScope::Production,
+                    is_secret: true,
+                    value: SecretString::new("secret-vercel-val"),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(!serde_json::to_string(&env_plan).unwrap().contains("secret-vercel-val"));
+        assert_eq!(client.rollback_deployment("prj-1", "dpl-0").await.unwrap().previous_id, "dpl-0");
     }
 }
