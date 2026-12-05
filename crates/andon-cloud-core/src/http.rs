@@ -80,12 +80,21 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     /// Build a new transport from `config`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(config: TransportConfig) -> Result<Self> {
         let client = Client::builder()
             .user_agent(config.user_agent)
             .timeout(config.timeout)
             .connect_timeout(config.connect_timeout)
             .build()?;
+        Ok(Self { client, retry: config.retry })
+    }
+
+    /// Build a new transport from `config` on `wasm32` (Cloudflare Workers / browser `fetch`).
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn new(config: TransportConfig) -> Result<Self> {
+        let client = Client::builder().build()?;
         Ok(Self { client, retry: config.retry })
     }
 
@@ -146,14 +155,14 @@ impl HttpTransport {
                             ?delay,
                             "transient cloud API response; retrying"
                         );
-                        tokio::time::sleep(delay).await;
+                        sleep_for(delay).await;
                         attempt += 1;
                         continue;
                     }
                     return Ok(resp);
                 }
                 Err(err) => {
-                    let transient = err.is_timeout() || err.is_connect();
+                    let transient = is_transient_transport_err(&err);
                     if transient && (is_idempotent || retry_non_idempotent) && attempt < self.retry.max_retries {
                         let delay = self.retry.delay_for(attempt, None);
                         warn!(
@@ -164,7 +173,7 @@ impl HttpTransport {
                             error = %err,
                             "transient transport failure; retrying"
                         );
-                        tokio::time::sleep(delay).await;
+                        sleep_for(delay).await;
                         attempt += 1;
                         continue;
                     }
@@ -179,6 +188,44 @@ impl HttpTransport {
 pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let raw = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim();
     raw.parse::<u64>().ok().map(Duration::from_secs)
+}
+
+/// Percent-encode a single URL path segment or RFC-3986 query component (leaving only
+/// unreserved ASCII bytes `A-Z a-z 0-9 - _ . ~` unescaped).
+pub fn encode_path_segment(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_transient_transport_err(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn is_transient_transport_err(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_request()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn sleep_for(delay: Duration) {
+    tokio::time::sleep(delay).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn sleep_for(delay: Duration) {
+    let ms = u32::try_from(delay.as_millis()).unwrap_or(u32::MAX);
+    gloo_timers::future::TimeoutFuture::new(ms).await;
 }
 
 /// Map a non-2xx HTTP status code into a structured [`CloudError`] (`Auth`, `NotFound`,

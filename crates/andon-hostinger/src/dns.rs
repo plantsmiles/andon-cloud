@@ -1,7 +1,7 @@
 //! Hostinger DNS Zone Records, Validation, Deletion, Reset, and Snapshot APIs (`/api/dns/v1/...`).
 
 use crate::HostingerClient;
-use andon_cloud_core::Result;
+use andon_cloud_core::{Result, encode_path_segment};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -88,7 +88,8 @@ impl<'a> DnsClient<'a> {
 
     /// `GET /api/dns/v1/zones/{domain}`
     pub async fn get_zone(&self, domain: &str) -> Result<Vec<HostingerDnsRecordSet>> {
-        self.client.get_json(&format!("api/dns/v1/zones/{domain}"), &[]).await
+        let dom = encode_path_segment(domain);
+        self.client.get_json(&format!("api/dns/v1/zones/{dom}"), &[]).await
     }
 
     /// `PUT /api/dns/v1/zones/{domain}`
@@ -97,7 +98,8 @@ impl<'a> DnsClient<'a> {
         domain: &str,
         req: &UpdateDnsZoneRequest,
     ) -> Result<Value> {
-        self.client.put_json(&format!("api/dns/v1/zones/{domain}"), req).await
+        let dom = encode_path_segment(domain);
+        self.client.put_json(&format!("api/dns/v1/zones/{dom}"), req).await
     }
 
     /// `DELETE /api/dns/v1/zones/{domain}`
@@ -106,7 +108,8 @@ impl<'a> DnsClient<'a> {
         domain: &str,
         req: &DeleteDnsRecordsRequest,
     ) -> Result<Value> {
-        self.client.delete_with_json(&format!("api/dns/v1/zones/{domain}"), req).await
+        let dom = encode_path_segment(domain);
+        self.client.delete_with_json(&format!("api/dns/v1/zones/{dom}"), req).await
     }
 
     /// `POST /api/dns/v1/zones/{domain}/validate`
@@ -115,23 +118,27 @@ impl<'a> DnsClient<'a> {
         domain: &str,
         req: &UpdateDnsZoneRequest,
     ) -> Result<Value> {
-        self.client.post_json(&format!("api/dns/v1/zones/{domain}/validate"), req).await
+        let dom = encode_path_segment(domain);
+        self.client.post_json(&format!("api/dns/v1/zones/{dom}/validate"), req).await
     }
 
     /// `POST /api/dns/v1/zones/{domain}/reset`
     pub async fn reset_zone(&self, domain: &str) -> Result<Value> {
-        self.client.post_empty(&format!("api/dns/v1/zones/{domain}/reset")).await
+        let dom = encode_path_segment(domain);
+        self.client.post_empty(&format!("api/dns/v1/zones/{dom}/reset")).await
     }
 
     /// `GET /api/dns/v1/snapshots/{domain}`
     pub async fn list_snapshots(&self, domain: &str) -> Result<Vec<DnsSnapshot>> {
-        self.client.get_json(&format!("api/dns/v1/snapshots/{domain}"), &[]).await
+        let dom = encode_path_segment(domain);
+        self.client.get_json(&format!("api/dns/v1/snapshots/{dom}"), &[]).await
     }
 
     /// `POST /api/dns/v1/snapshots/{domain}/{snapshot_id}/restore`
     pub async fn restore_snapshot(&self, domain: &str, snapshot_id: u64) -> Result<Value> {
+        let dom = encode_path_segment(domain);
         self.client
-            .post_empty(&format!("api/dns/v1/snapshots/{domain}/{snapshot_id}/restore"))
+            .post_empty(&format!("api/dns/v1/snapshots/{dom}/{snapshot_id}/restore"))
             .await
     }
 }

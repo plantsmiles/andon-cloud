@@ -1,7 +1,7 @@
 //! Cloudflare Storage & Data APIs: KV, R2, D1, Queues, Hyperdrive, and Durable Objects.
 
 use crate::{CloudflareClient, ResponseEnvelope};
-use andon_cloud_core::Result;
+use andon_cloud_core::{Result, encode_path_segment};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -219,9 +219,10 @@ impl<'a> StorageClient<'a> {
     /// `GET /accounts/{account_id}/storage/kv/namespaces/{namespace_id}/values/{key}`
     pub async fn read_kv_value(&self, namespace_id: &str, key: &str) -> Result<String> {
         let acct = self.client.require_account_id()?;
+        let enc_key = encode_path_segment(key);
         self.client
             .get_text(
-                &format!("accounts/{acct}/storage/kv/namespaces/{namespace_id}/values/{key}"),
+                &format!("accounts/{acct}/storage/kv/namespaces/{namespace_id}/values/{enc_key}"),
                 &[],
             )
             .await
@@ -235,9 +236,10 @@ impl<'a> StorageClient<'a> {
         value: Vec<u8>,
     ) -> Result<ResponseEnvelope<Value>> {
         let acct = self.client.require_account_id()?;
+        let enc_key = encode_path_segment(key);
         self.client
             .put_raw(
-                &format!("accounts/{acct}/storage/kv/namespaces/{namespace_id}/values/{key}"),
+                &format!("accounts/{acct}/storage/kv/namespaces/{namespace_id}/values/{enc_key}"),
                 "text/plain",
                 value,
             )
@@ -251,9 +253,10 @@ impl<'a> StorageClient<'a> {
         key: &str,
     ) -> Result<ResponseEnvelope<Value>> {
         let acct = self.client.require_account_id()?;
+        let enc_key = encode_path_segment(key);
         self.client
             .delete_json(&format!(
-                "accounts/{acct}/storage/kv/namespaces/{namespace_id}/values/{key}"
+                "accounts/{acct}/storage/kv/namespaces/{namespace_id}/values/{enc_key}"
             ))
             .await
     }

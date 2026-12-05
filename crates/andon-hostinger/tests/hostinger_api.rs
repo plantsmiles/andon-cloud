@@ -357,3 +357,56 @@ async fn docker_deploy_provider_rollbacks_telemetry_and_errors_work() {
     let err = client.vps().get_vm(999).await.unwrap_err();
     assert!(matches!(err, CloudError::NotFound { .. }), "{err:?}");
 }
+
+#[tokio::test]
+async fn apply_dns_plan_groups_multiple_txt_records_into_single_rrset() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/dns/v1/zones/example.test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/dns/v1/zones/example.test/validate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "message": "valid" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/dns/v1/zones/example.test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "message": "updated" })))
+        .mount(&server)
+        .await;
+
+    let client = test_client(&server);
+    let desired = vec![
+        DnsRecordInput {
+            name: "example.test".into(),
+            record_type: DnsRecordType::Txt,
+            content: "v=spf1 ~all".into(),
+            ttl: Some(3600),
+            proxied: None,
+            priority: None,
+            comment: None,
+        },
+        DnsRecordInput {
+            name: "@".into(),
+            record_type: DnsRecordType::Txt,
+            content: "verify=abc".into(),
+            ttl: Some(3600),
+            proxied: None,
+            priority: None,
+            comment: None,
+        },
+    ];
+    let plan = client.plan_dns_sync("example.test", &desired).await.unwrap();
+    let outcome = client.apply_dns_plan("example.test", &plan).await.unwrap();
+    assert_eq!(outcome.applied, 2);
+
+    let reqs = server.received_requests().await.unwrap();
+    let put_req = reqs.iter().find(|r| r.method == wiremock::http::Method::PUT).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&put_req.body).unwrap();
+    let zone = body["zone"].as_array().unwrap();
+    assert_eq!(zone.len(), 1, "expected 1 grouped RRset, got {zone:?}");
+    assert_eq!(zone[0]["records"].as_array().unwrap().len(), 2);
+}

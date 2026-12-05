@@ -10,9 +10,24 @@ use crate::types::{
 };
 use async_trait::async_trait;
 
+/// `Send + Sync` on native targets, unconstrained on single-threaded `wasm32` (Cloudflare Workers).
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSendSync: Send + Sync {}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + Sync + ?Sized> MaybeSendSync for T {}
+
+/// `Send + Sync` on native targets, unconstrained on single-threaded `wasm32` (Cloudflare Workers).
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSendSync {}
+
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSendSync for T {}
+
 /// Base metadata and health probe implemented by every cloud provider.
-#[async_trait]
-pub trait CloudProvider: Send + Sync {
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait CloudProvider: MaybeSendSync {
     /// Stable provider slug (for example `"cloudflare"`, `"railway"`, `"vercel"`).
     fn provider_id(&self) -> &'static str;
 
@@ -24,7 +39,8 @@ pub trait CloudProvider: Send + Sync {
 }
 
 /// Provider-agnostic DNS record management with native `L1` plan-and-approve support.
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait DnsProvider: CloudProvider {
     /// List DNS records in `zone_id`.
     async fn list_dns_records(&self, zone_id: &str, page: PageRequest) -> Result<Page<DnsRecord>>;
@@ -37,7 +53,8 @@ pub trait DnsProvider: CloudProvider {
 }
 
 /// Custom domain / SSL-for-SaaS provisioning and quota inspection.
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait CustomDomainProvider: CloudProvider {
     /// List configured custom hostnames for `scope` (zone ID or project ID).
     async fn list_custom_hostnames(
@@ -65,7 +82,8 @@ pub trait CustomDomainProvider: CloudProvider {
 }
 
 /// Application, Worker, Pages, or service deployment lifecycle.
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait DeployProvider: CloudProvider {
     /// List recent deployments for `project`.
     async fn list_deployments(&self, project: &str, page: PageRequest) -> Result<Page<Deployment>>;
@@ -86,7 +104,8 @@ pub trait DeployProvider: CloudProvider {
 }
 
 /// Runtime environment variable and secret syncing with `L1` redacted diffs.
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait EnvSecretProvider: CloudProvider {
     /// List existing variable/secret keys (secret values are NEVER returned).
     async fn list_env_vars(&self, project: &str, scope: &EnvScope) -> Result<Vec<EnvVar>>;
@@ -99,7 +118,8 @@ pub trait EnvSecretProvider: CloudProvider {
 }
 
 /// Production logs, error issue tracking, and account/zone quota telemetry.
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait TelemetryProvider: CloudProvider {
     /// Fetch recent production error issues (feeds `prod-triage`).
     async fn list_error_issues(
@@ -116,7 +136,8 @@ pub trait TelemetryProvider: CloudProvider {
 }
 
 /// Managed database and branch inspection/provisioning (D1, Neon, Supabase, RDS).
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait DatabaseProvider: CloudProvider {
     /// List managed databases in `scope` (account/project).
     async fn list_databases(&self, scope: &str) -> Result<Vec<DatabaseInstance>>;

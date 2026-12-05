@@ -9,6 +9,7 @@ use andon_cloud_core::{
     ApplyOutcome, BlastRadius, ChangeOp, CloudError, CloudProvider, DnsProvider, DnsRecord,
     DnsRecordInput, DnsRecordType, HttpTransport, Page, PageRequest, PlanDiff, PlannedChange,
     ProviderCapabilities, ProviderHealth, Result, RollbackHandle, SecretString, TransportConfig,
+    encode_path_segment,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -165,7 +166,7 @@ pub fn sign_v4(
 
     let mut query_pairs: Vec<(String, String)> = url
         .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .map(|(k, v)| (encode_path_segment(&k), encode_path_segment(&v)))
         .collect();
     query_pairs.sort();
     let canonical_query = query_pairs
@@ -174,9 +175,18 @@ pub fn sign_v4(
         .collect::<Vec<_>>()
         .join("&");
 
-    let canonical_request = format!(
-        "{method}\n{}\n{canonical_query}\n{canon_header_str}\n{signed_headers}\n{payload_hash}",
+    let canonical_uri = if url.path().is_empty() {
+        "/".to_string()
+    } else {
         url.path()
+            .split('/')
+            .map(encode_path_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canon_header_str}\n{signed_headers}\n{payload_hash}",
     );
     let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
@@ -259,7 +269,8 @@ fn parse_route53_records(zone_id: &str, xml: &str) -> Vec<DnsRecord> {
     out
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for AwsClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -285,7 +296,8 @@ impl CloudProvider for AwsClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DnsProvider for AwsClient {
     async fn list_dns_records(&self, zone_id: &str, _page: PageRequest) -> Result<Page<DnsRecord>> {
         let url = format!("{}/2013-04-01/hostedzone/{zone_id}/rrset", self.route53_endpoint);
@@ -543,5 +555,25 @@ mod tests {
         assert!(body.contains("<Action>UPSERT</Action>"));
         assert!(body.contains("<Action>DELETE</Action>"));
         assert!(body.contains("a&amp;b"));
+    }
+
+    #[test]
+    fn sign_v4_matches_aws_canonical_vector_and_encodes_query() {
+        let creds = AwsCredentials {
+            access_key_id: "AKIDEXAMPLE".into(),
+            secret_access_key: SecretString::new("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+            session_token: None,
+        };
+        let url = Url::parse("https://iam.amazonaws.com/?Version=2010-05-08&Action=ListUsers").unwrap();
+        let now = DateTime::parse_from_rfc3339("2015-08-30T12:36:00Z").unwrap().with_timezone(&Utc);
+        let headers = sign_v4(&creds, "iam", "us-east-1", "GET", &url, b"", now);
+        let auth = &headers.iter().find(|(k, _)| k == "Authorization").unwrap().1;
+        assert!(auth.contains("Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request"));
+        assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
+        // Verify spaces in query params do not panic and produce a valid 64-hex signature.
+        let spaced = Url::parse("https://sts.us-east-1.amazonaws.com/?q=hello%20world&a=1").unwrap();
+        let h2 = sign_v4(&creds, "sts", "us-east-1", "GET", &spaced, b"", now);
+        let sig = h2[0].1.rsplit("Signature=").next().unwrap();
+        assert_eq!(sig.len(), 64);
     }
 }

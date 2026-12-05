@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Provider slug for Fly.io.
 pub const PROVIDER_ID: &str = "fly";
@@ -93,7 +93,8 @@ impl FlyClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for FlyClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -120,7 +121,8 @@ impl CloudProvider for FlyClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DeployProvider for FlyClient {
     async fn list_deployments(&self, project: &str, _page: PageRequest) -> Result<Page<Deployment>> {
         let val = self
@@ -192,7 +194,8 @@ impl DeployProvider for FlyClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl EnvSecretProvider for FlyClient {
     async fn list_env_vars(&self, project: &str, scope: &EnvScope) -> Result<Vec<EnvVar>> {
         let val = self
@@ -213,21 +216,30 @@ impl EnvSecretProvider for FlyClient {
     }
 
     async fn plan_env_sync(&self, project: &str, desired: &[EnvVarInput]) -> Result<PlanDiff> {
-        let existing: HashMap<String, ()> = self
-            .list_env_vars(project, &EnvScope::Production)
-            .await?
-            .into_iter()
-            .map(|e| (e.key, ()))
-            .collect();
+        let mut by_scope: HashMap<String, HashSet<String>> = HashMap::new();
         let mut plan = PlanDiff::new(PROVIDER_ID, project);
         for want in desired {
-            let is_update = existing.contains_key(&want.key);
+            let scope_key = want.scope.as_str().to_string();
+            if !by_scope.contains_key(&scope_key) {
+                let keys = self
+                    .list_env_vars(project, &want.scope)
+                    .await?
+                    .into_iter()
+                    .map(|e| e.key)
+                    .collect();
+                by_scope.insert(scope_key.clone(), keys);
+            }
+            let is_update = by_scope.get(&scope_key).is_some_and(|s| s.contains(&want.key));
+            let risk = match want.scope {
+                EnvScope::Production => BlastRadius::High,
+                _ => BlastRadius::Low,
+            };
             plan.push(PlannedChange {
                 op: if is_update { ChangeOp::Update } else { ChangeOp::Create },
                 resource_kind: "fly_secret".into(),
                 resource_name: want.key.clone(),
                 existing_id: if is_update { Some(want.key.clone()) } else { None },
-                blast_radius: BlastRadius::High,
+                blast_radius: risk,
                 summary: format!("sync Fly secret '{}' [REDACTED]", want.key),
                 before: None,
                 after: Some(json!({ "name": want.key, "value": "[REDACTED]" })),

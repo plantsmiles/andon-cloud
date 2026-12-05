@@ -20,13 +20,13 @@ pub mod traits;
 pub mod types;
 
 pub use error::{CloudError, Result};
-pub use http::{HttpTransport, RetryPolicy, TransportConfig};
+pub use http::{HttpTransport, RetryPolicy, TransportConfig, encode_path_segment};
 pub use pagination::{Page, PageRequest, PageToken};
 pub use plan::{ApplyOutcome, BlastRadius, ChangeOp, PlanDiff, PlannedChange, RollbackHandle};
 pub use secret::SecretString;
 pub use traits::{
     CloudProvider, CustomDomainProvider, DatabaseProvider, DeployProvider, DnsProvider,
-    EnvSecretProvider, TelemetryProvider,
+    EnvSecretProvider, MaybeSendSync, TelemetryProvider,
 };
 pub use types::{
     CustomHostname, CustomHostnameInput, CustomHostnameStatus, DatabaseBranch, DatabaseInstance,

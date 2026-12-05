@@ -100,7 +100,8 @@ impl NeonClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for NeonClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -122,7 +123,8 @@ impl CloudProvider for NeonClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DatabaseProvider for NeonClient {
     async fn list_databases(&self, _scope: &str) -> Result<Vec<DatabaseInstance>> {
         let val = self.request(Method::GET, "projects", None).await?;

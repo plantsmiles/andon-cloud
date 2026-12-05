@@ -161,7 +161,8 @@ fn next_page_token(info: Option<&crate::ResultInfo>) -> Option<PageToken> {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for CloudflareClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -214,7 +215,8 @@ async fn fetch_all_dns_records(
     Ok(existing)
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DnsProvider for CloudflareClient {
     async fn list_dns_records(&self, zone_id: &str, page: PageRequest) -> Result<Page<DnsRecord>> {
         let env = self
@@ -409,7 +411,8 @@ impl DnsProvider for CloudflareClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CustomDomainProvider for CloudflareClient {
     async fn list_custom_hostnames(
         &self,
@@ -520,7 +523,8 @@ impl CustomDomainProvider for CloudflareClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DeployProvider for CloudflareClient {
     async fn list_deployments(&self, project: &str, page: PageRequest) -> Result<Page<Deployment>> {
         if let Some(script) = project.strip_prefix("worker:") {
@@ -619,7 +623,8 @@ impl DeployProvider for CloudflareClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl EnvSecretProvider for CloudflareClient {
     async fn list_env_vars(&self, project: &str, scope: &EnvScope) -> Result<Vec<EnvVar>> {
         if let Some(pages_project) = project.strip_prefix("pages:") {
@@ -806,7 +811,8 @@ impl EnvSecretProvider for CloudflareClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl TelemetryProvider for CloudflareClient {
     async fn list_error_issues(&self, project: &str, limit: u32) -> Result<Vec<ErrorIssue>> {
         let now_ms = Utc::now().timestamp_millis();
@@ -938,7 +944,8 @@ impl TelemetryProvider for CloudflareClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DatabaseProvider for CloudflareClient {
     async fn list_databases(&self, scope: &str) -> Result<Vec<DatabaseInstance>> {
         let dbs = if let Some(acct) = self.account_id() {

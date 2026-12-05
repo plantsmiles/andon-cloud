@@ -17,7 +17,7 @@ use andon_cloud_core::{
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn to_dns_type(raw: &str) -> DnsRecordType {
     match raw.to_ascii_uppercase().as_str() {
@@ -164,7 +164,8 @@ impl HostingerClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for HostingerClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -192,7 +193,8 @@ impl CloudProvider for HostingerClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DnsProvider for HostingerClient {
     async fn list_dns_records(&self, zone_id: &str, _page: PageRequest) -> Result<Page<DnsRecord>> {
         let rrsets = self.dns().get_zone(zone_id).await?;
@@ -232,7 +234,7 @@ impl DnsProvider for HostingerClient {
         }
 
         let mut plan = PlanDiff::new(PROVIDER_ID, zone_id);
-        let mut to_validate = Vec::new();
+        let mut to_validate_map: BTreeMap<(String, String), HostingerDnsRecordSet> = BTreeMap::new();
 
         for want in desired {
             let rel = relative_record_name(zone_id, &want.name);
@@ -272,12 +274,16 @@ impl DnsProvider for HostingerClient {
                         before: Some(serde_json::to_value(cur)?),
                         after: Some(after_val),
                     });
-                    to_validate.push(HostingerDnsRecordSet {
-                        name: rel,
-                        record_type: rtype,
-                        ttl: desired_ttl,
-                        records: vec![HostingerDnsValue { content, is_disabled: false }],
-                    });
+                    to_validate_map
+                        .entry((rtype.clone(), rel.clone()))
+                        .or_insert_with(|| HostingerDnsRecordSet {
+                            name: rel,
+                            record_type: rtype,
+                            ttl: desired_ttl,
+                            records: Vec::new(),
+                        })
+                        .records
+                        .push(HostingerDnsValue { content, is_disabled: false });
                 }
             } else {
                 plan.push(PlannedChange {
@@ -290,15 +296,20 @@ impl DnsProvider for HostingerClient {
                     before: None,
                     after: Some(after_val),
                 });
-                to_validate.push(HostingerDnsRecordSet {
-                    name: rel,
-                    record_type: rtype,
-                    ttl: desired_ttl,
-                    records: vec![HostingerDnsValue { content, is_disabled: false }],
-                });
+                to_validate_map
+                    .entry((rtype.clone(), rel.clone()))
+                    .or_insert_with(|| HostingerDnsRecordSet {
+                        name: rel,
+                        record_type: rtype,
+                        ttl: desired_ttl,
+                        records: Vec::new(),
+                    })
+                    .records
+                    .push(HostingerDnsValue { content, is_disabled: false });
             }
         }
 
+        let to_validate: Vec<HostingerDnsRecordSet> = to_validate_map.into_values().collect();
         if !to_validate.is_empty()
             && let Err(err) = self
                 .dns()
@@ -319,7 +330,9 @@ impl DnsProvider for HostingerClient {
             )));
         }
 
-        let mut upserts: Vec<HostingerDnsRecordSet> = Vec::new();
+        // Group multiple records sharing the same (type, name) into a single Hostinger RRset
+        // so `overwrite: true` does not clobber multi-value TXT/MX/A records.
+        let mut upserts_map: BTreeMap<(String, String), HostingerDnsRecordSet> = BTreeMap::new();
         let mut deletes: Vec<DeleteDnsFilter> = Vec::new();
         let mut resource_ids = Vec::new();
         let mut rollbacks = Vec::new();
@@ -346,12 +359,15 @@ impl DnsProvider for HostingerClient {
                         });
                     }
                     resource_ids.push(id);
-                    upserts.push(HostingerDnsRecordSet {
-                        name: rel,
-                        record_type: rtype,
-                        ttl: input.ttl.unwrap_or(14400),
-                        records: vec![HostingerDnsValue { content, is_disabled: false }],
-                    });
+                    let entry = upserts_map
+                        .entry((rtype.clone(), rel.clone()))
+                        .or_insert_with(|| HostingerDnsRecordSet {
+                            name: rel,
+                            record_type: rtype,
+                            ttl: input.ttl.unwrap_or(14400),
+                            records: Vec::new(),
+                        });
+                    entry.records.push(HostingerDnsValue { content, is_disabled: false });
                 }
                 ChangeOp::Delete => {
                     let id = change.existing_id.as_deref().ok_or_else(|| {
@@ -371,6 +387,7 @@ impl DnsProvider for HostingerClient {
             }
         }
 
+        let upserts: Vec<HostingerDnsRecordSet> = upserts_map.into_values().collect();
         if !upserts.is_empty() {
             self.dns()
                 .update_zone(zone_id, &UpdateDnsZoneRequest { overwrite: true, zone: upserts })
@@ -393,7 +410,8 @@ impl DnsProvider for HostingerClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DeployProvider for HostingerClient {
     async fn list_deployments(&self, project: &str, _page: PageRequest) -> Result<Page<Deployment>> {
         if project.trim().is_empty() || project.trim() == "*" {
@@ -475,7 +493,8 @@ impl DeployProvider for HostingerClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl TelemetryProvider for HostingerClient {
     async fn list_error_issues(&self, project: &str, limit: u32) -> Result<Vec<ErrorIssue>> {
         let (vm_id, _) = parse_project_target(self, project)?;

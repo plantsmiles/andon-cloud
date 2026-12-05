@@ -332,10 +332,50 @@ async fn telemetry_logs_errors_and_quotas_work() {
     let logs = client.fetch_logs("app-prod", 5).await.unwrap();
     assert_eq!(logs.len(), 2);
     assert_eq!(logs[0].level, LogLevel::Info);
+    assert_eq!(logs[0].timestamp.to_rfc3339(), "2026-12-04T18:00:00+00:00");
     assert_eq!(logs[1].level, LogLevel::Warn);
 
     let quotas = client.list_quotas("").await.unwrap();
     assert_eq!(quotas[0].used, 1);
+}
+
+#[tokio::test]
+async fn env_sync_never_leaks_secret_in_error_and_quotes_special_chars() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/exec"))
+        .and(body_string_contains("umask 077"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-Exe-Exit", "1")
+                .set_body_string("no such vm: ghost-vm"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = test_client(&server);
+    let err = client
+        .apply_env_sync(
+            "ghost-vm",
+            &[EnvVarInput {
+                key: "WEBHOOK_SECRET".into(),
+                scope: EnvScope::Production,
+                is_secret: true,
+                value: SecretString::new("pa'ss $word; with spaces"),
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CloudError::NotFound { .. }), "{err:?}");
+    let err_str = err.to_string();
+    assert!(!err_str.contains("pa'ss"), "secret leaked into error: {err_str}");
+    assert!(!err_str.contains("$word"), "secret leaked into error: {err_str}");
+    assert!(err_str.contains("[REDACTED]"));
+
+    let reqs = server.received_requests().await.unwrap();
+    let sent = String::from_utf8_lossy(&reqs[0].body);
+    assert!(sent.contains("'pa'\\''ss $word; with spaces'"));
 }
 
 #[tokio::test]

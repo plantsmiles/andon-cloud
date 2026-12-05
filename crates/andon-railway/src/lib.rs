@@ -19,7 +19,7 @@ use chrono::Utc;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Provider slug for Railway.
 pub const PROVIDER_ID: &str = "railway";
@@ -148,7 +148,8 @@ fn map_status(raw: &str) -> DeployStatus {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for RailwayClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -175,7 +176,8 @@ impl CloudProvider for RailwayClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DeployProvider for RailwayClient {
     async fn list_deployments(&self, project: &str, page: PageRequest) -> Result<Page<Deployment>> {
         let first = page.per_page.unwrap_or(20);
@@ -266,7 +268,8 @@ impl DeployProvider for RailwayClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl EnvSecretProvider for RailwayClient {
     async fn list_env_vars(&self, project: &str, scope: &EnvScope) -> Result<Vec<EnvVar>> {
         let env_id = self.environment_id.as_deref().unwrap_or(scope.as_str());
@@ -284,21 +287,30 @@ impl EnvSecretProvider for RailwayClient {
     }
 
     async fn plan_env_sync(&self, project: &str, desired: &[EnvVarInput]) -> Result<PlanDiff> {
-        let existing: HashMap<String, ()> = self
-            .list_env_vars(project, &EnvScope::Production)
-            .await?
-            .into_iter()
-            .map(|v| (v.key, ()))
-            .collect();
+        let mut by_scope: HashMap<String, HashSet<String>> = HashMap::new();
         let mut plan = PlanDiff::new(PROVIDER_ID, project);
         for want in desired {
-            let is_update = existing.contains_key(&want.key);
+            let scope_key = want.scope.as_str().to_string();
+            if !by_scope.contains_key(&scope_key) {
+                let keys = self
+                    .list_env_vars(project, &want.scope)
+                    .await?
+                    .into_iter()
+                    .map(|v| v.key)
+                    .collect();
+                by_scope.insert(scope_key.clone(), keys);
+            }
+            let is_update = by_scope.get(&scope_key).is_some_and(|s| s.contains(&want.key));
+            let risk = match want.scope {
+                EnvScope::Production => BlastRadius::High,
+                _ => BlastRadius::Low,
+            };
             plan.push(PlannedChange {
                 op: if is_update { ChangeOp::Update } else { ChangeOp::Create },
                 resource_kind: "railway_variable".into(),
                 resource_name: format!("{} ({})", want.key, want.scope.as_str()),
                 existing_id: if is_update { Some(want.key.clone()) } else { None },
-                blast_radius: BlastRadius::High,
+                blast_radius: risk,
                 summary: format!(
                     "{} Railway variable '{}' [REDACTED]",
                     if is_update { "update" } else { "create" },
@@ -335,7 +347,8 @@ impl EnvSecretProvider for RailwayClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl TelemetryProvider for RailwayClient {
     async fn list_error_issues(&self, _project: &str, _limit: u32) -> Result<Vec<ErrorIssue>> {
         Ok(Vec::new())

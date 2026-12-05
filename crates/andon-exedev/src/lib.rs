@@ -293,6 +293,10 @@ impl ExeDevClient {
     /// Fails with a structured [`CloudError`] when HTTP status is non-2xx or when the
     /// `X-Exe-Exit` header reports a non-zero exit code.
     pub async fn exec_raw(&self, command: &str) -> Result<ExecOutput> {
+        self.exec_raw_with_hint(command, command.trim()).await
+    }
+
+    async fn exec_raw_with_hint(&self, command: &str, redacted_hint: &str) -> Result<ExecOutput> {
         let cmd = command.trim();
         if cmd.is_empty() {
             return Err(CloudError::InvalidInput("exe.dev command cannot be empty".into()));
@@ -313,7 +317,7 @@ impl ExeDevClient {
                     .body(payload.clone())
             })
             .await?;
-        decode_exec_response(resp, cmd).await
+        decode_exec_response(resp, redacted_hint).await
     }
 
     /// Execute a command via `POST /exec` and deserialize its JSON stdout into `T`.
@@ -550,11 +554,14 @@ impl ExeDevClient {
     }
 
     async fn list_env_keys_on_vm(&self, vm_name: &str) -> Result<Vec<String>> {
+        validate_identifier(vm_name, "vm_name")?;
         let quoted_path = shell_quote(&self.env_file);
         let cmd = format!(
-            "sh -c 'if [ -f {quoted_path} ]; then sed -n \"s/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p\" {quoted_path}; fi'"
+            "ssh {vm_name} sh -c 'if [ -f \"$1\" ]; then sed -n \"s/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p\" \"$1\"; fi' _ {quoted_path}"
         );
-        let out = self.ssh_exec(vm_name, &cmd).await?;
+        let out = self
+            .exec_raw_with_hint(&cmd, &format!("ssh {vm_name} list_env_keys"))
+            .await?;
         let mut keys: Vec<String> = out
             .stdout
             .lines()
@@ -681,7 +688,14 @@ fn map_domain(d: ExeDomain) -> CustomHostname {
     }
 }
 
-#[async_trait]
+fn parse_journalctl_timestamp(line: &str) -> DateTime<Utc> {
+    let first_tok = line.split_whitespace().next().unwrap_or("");
+    DateTime::parse_from_rfc3339(first_tok)
+        .map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc))
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for ExeDevClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -709,7 +723,8 @@ impl CloudProvider for ExeDevClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DeployProvider for ExeDevClient {
     async fn list_deployments(&self, project: &str, _page: PageRequest) -> Result<Page<Deployment>> {
         let vms = self.list_vms().await?;
@@ -789,7 +804,8 @@ impl DeployProvider for ExeDevClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CustomDomainProvider for ExeDevClient {
     async fn list_custom_hostnames(
         &self,
@@ -858,7 +874,8 @@ impl CustomDomainProvider for ExeDevClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl EnvSecretProvider for ExeDevClient {
     async fn list_env_vars(&self, project: &str, scope: &EnvScope) -> Result<Vec<EnvVar>> {
         let keys = self.list_env_keys_on_vm(project).await?;
@@ -907,18 +924,26 @@ impl EnvSecretProvider for ExeDevClient {
         validate_identifier(project, "project")?;
         for item in desired {
             validate_env_key(&item.key)?;
+            if item.value.expose_secret().contains('\n') || item.value.expose_secret().contains('\r')
+            {
+                return Err(CloudError::InvalidInput(format!(
+                    "env var '{}' value must be single-line for .env sync",
+                    item.key
+                )));
+            }
         }
         let mut resource_ids = Vec::with_capacity(desired.len());
         let env_path = shell_quote(&self.env_file);
         for want in desired {
-            let line = format!("{}={}", want.key, want.value.expose_secret());
-            let quoted_line = shell_quote(&line);
-            let key = &want.key;
-            // Atomically replace or append key in env file and lock permissions to 0600.
-            let script = format!(
-                "sh -c 'umask 077; touch {env_path}; grep -v \"^{key}=\" {env_path} > {env_path}.tmp || true; printf \"%s\\n\" {quoted_line} >> {env_path}.tmp; mv {env_path}.tmp {env_path}; chmod 600 {env_path}'"
+            let quoted_key = shell_quote(&want.key);
+            let quoted_val = shell_quote(want.value.expose_secret());
+            // Pass path, key, and value as positional args to `sh -c` so there is zero nested
+            // quoting, and pass a redacted command hint so secrets can never leak in errors.
+            let full_cmd = format!(
+                "ssh {project} sh -c 'umask 077; f=\"$1\"; k=\"$2\"; v=\"$3\"; touch \"$f\"; grep -v \"^${{k}}=\" \"$f\" > \"$f.tmp\" || true; printf \"%s=%s\\n\" \"$k\" \"$v\" >> \"$f.tmp\"; mv \"$f.tmp\" \"$f\"; chmod 600 \"$f\"' _ {env_path} {quoted_key} {quoted_val}"
             );
-            self.ssh_exec(project, &script).await?;
+            let hint = format!("ssh {project} sync_env({}) [REDACTED]", want.key);
+            self.exec_raw_with_hint(&full_cmd, &hint).await?;
             resource_ids.push(want.key.clone());
         }
         Ok(ApplyOutcome {
@@ -932,7 +957,8 @@ impl EnvSecretProvider for ExeDevClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl TelemetryProvider for ExeDevClient {
     async fn list_error_issues(&self, project: &str, limit: u32) -> Result<Vec<ErrorIssue>> {
         let cap = limit.clamp(1, 500);
@@ -940,10 +966,11 @@ impl TelemetryProvider for ExeDevClient {
         let out = self.ssh_exec(project, &cmd).await?;
         let mut issues = Vec::new();
         for (idx, line) in out.stdout.lines().filter(|l| !l.trim().is_empty()).take(cap as usize).enumerate() {
+            let trimmed = line.trim();
             issues.push(ErrorIssue {
                 id: format!("exedev-{project}-err-{idx}"),
                 provider: PROVIDER_ID.into(),
-                title: line.trim().chars().take(200).collect(),
+                title: trimmed.chars().take(200).collect(),
                 status: IssueStatus::Open,
                 severity: IssueSeverity::High,
                 occurrences: 1,
@@ -951,7 +978,7 @@ impl TelemetryProvider for ExeDevClient {
                 culprit: Some(project.to_string()),
                 url: Some(format!("https://{project}.exe.xyz")),
                 first_seen: None,
-                last_seen: Some(Utc::now()),
+                last_seen: Some(parse_journalctl_timestamp(trimmed)),
             });
         }
         Ok(issues)
@@ -967,7 +994,8 @@ impl TelemetryProvider for ExeDevClient {
             .filter(|l| !l.trim().is_empty())
             .take(cap as usize)
             .map(|line| {
-                let low = line.to_ascii_lowercase();
+                let trimmed = line.trim();
+                let low = trimmed.to_ascii_lowercase();
                 let level = if low.contains("error") || low.contains("panic") || low.contains("fatal") {
                     LogLevel::Error
                 } else if low.contains("warn") {
@@ -978,10 +1006,10 @@ impl TelemetryProvider for ExeDevClient {
                     LogLevel::Info
                 };
                 LogEntry {
-                    timestamp: Utc::now(),
+                    timestamp: parse_journalctl_timestamp(trimmed),
                     level,
                     service: service.to_string(),
-                    message: line.trim().to_string(),
+                    message: trimmed.to_string(),
                     metadata: None,
                 }
             })

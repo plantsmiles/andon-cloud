@@ -103,7 +103,7 @@ impl CloudError {
         match self {
             Self::RateLimited { .. } => true,
             Self::Api { status, .. } => *status == 408 || *status == 429 || *status >= 500,
-            Self::Transport(err) => err.is_timeout() || err.is_connect() || err.is_request(),
+            Self::Transport(err) => is_retryable_transport_err(err),
             _ => false,
         }
     }
@@ -117,4 +117,14 @@ impl CloudError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound { .. })
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_retryable_transport_err(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn is_retryable_transport_err(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_request()
 }

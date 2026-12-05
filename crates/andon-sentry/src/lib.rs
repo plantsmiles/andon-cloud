@@ -94,7 +94,8 @@ impl SentryClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for SentryClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -118,7 +119,8 @@ impl CloudProvider for SentryClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl TelemetryProvider for SentryClient {
     async fn list_error_issues(&self, project: &str, limit: u32) -> Result<Vec<ErrorIssue>> {
         let val = self

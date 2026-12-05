@@ -756,3 +756,17 @@ async fn dns_multi_txt_and_error_mapping_and_global_api_key_auth() {
         .result;
     assert!(zones.is_empty());
 }
+
+#[tokio::test]
+async fn kv_value_paths_percent_encode_special_characters() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/accounts/acct-123/storage/kv/namespaces/kv-1/values/tenant%2Ffoo%20bar"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("hello"))
+        .mount(&server)
+        .await;
+
+    let cf = test_client(&server);
+    let val = cf.storage().read_kv_value("kv-1", "tenant/foo bar").await.unwrap();
+    assert_eq!(val, "hello");
+}

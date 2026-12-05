@@ -14,7 +14,7 @@ use andon_cloud_core::{
 use async_trait::async_trait;
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Provider slug for Supabase.
 pub const PROVIDER_ID: &str = "supabase";
@@ -82,7 +82,8 @@ impl SupabaseClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CloudProvider for SupabaseClient {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ID
@@ -108,7 +109,8 @@ impl CloudProvider for SupabaseClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl DatabaseProvider for SupabaseClient {
     async fn list_databases(&self, _scope: &str) -> Result<Vec<DatabaseInstance>> {
         let val = self.request(Method::GET, "projects", None).await?;
@@ -154,7 +156,8 @@ impl DatabaseProvider for SupabaseClient {
     }
 }
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl EnvSecretProvider for SupabaseClient {
     async fn list_env_vars(&self, project: &str, scope: &EnvScope) -> Result<Vec<EnvVar>> {
         let val = self
@@ -175,21 +178,30 @@ impl EnvSecretProvider for SupabaseClient {
     }
 
     async fn plan_env_sync(&self, project: &str, desired: &[EnvVarInput]) -> Result<PlanDiff> {
-        let existing: HashMap<String, ()> = self
-            .list_env_vars(project, &EnvScope::Production)
-            .await?
-            .into_iter()
-            .map(|v| (v.key, ()))
-            .collect();
+        let mut by_scope: HashMap<String, HashSet<String>> = HashMap::new();
         let mut plan = PlanDiff::new(PROVIDER_ID, project);
         for want in desired {
-            let is_update = existing.contains_key(&want.key);
+            let scope_key = want.scope.as_str().to_string();
+            if !by_scope.contains_key(&scope_key) {
+                let keys = self
+                    .list_env_vars(project, &want.scope)
+                    .await?
+                    .into_iter()
+                    .map(|v| v.key)
+                    .collect();
+                by_scope.insert(scope_key.clone(), keys);
+            }
+            let is_update = by_scope.get(&scope_key).is_some_and(|s| s.contains(&want.key));
+            let risk = match want.scope {
+                EnvScope::Production => BlastRadius::High,
+                _ => BlastRadius::Low,
+            };
             plan.push(PlannedChange {
                 op: if is_update { ChangeOp::Update } else { ChangeOp::Create },
                 resource_kind: "supabase_secret".into(),
                 resource_name: want.key.clone(),
                 existing_id: if is_update { Some(want.key.clone()) } else { None },
-                blast_radius: BlastRadius::High,
+                blast_radius: risk,
                 summary: format!("sync Supabase secret '{}' [REDACTED]", want.key),
                 before: None,
                 after: Some(json!({ "name": want.key, "value": "[REDACTED]" })),
