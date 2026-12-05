@@ -67,6 +67,55 @@ pub struct D1Database {
     pub file_size: Option<u64>,
 }
 
+/// Typed result for one SQL statement returned by Cloudflare D1 `POST .../query`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct D1QueryResult {
+    /// Returned rows as JSON objects.
+    #[serde(default)]
+    pub results: Vec<Value>,
+    /// Whether this statement succeeded.
+    #[serde(default)]
+    pub success: bool,
+    /// Execution metadata (`duration`, `changes`, `last_row_id`, `rows_read`, `rows_written`).
+    #[serde(default)]
+    pub meta: Option<Value>,
+}
+
+/// One key-value entry for KV bulk writes (`PUT .../bulk`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvBulkItem {
+    /// Key name.
+    pub key: String,
+    /// Value payload.
+    pub value: String,
+    /// Optional expiration TTL in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiration_ttl: Option<u64>,
+    /// Optional JSON metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+/// Cloudflare Queue consumer attachment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueConsumer {
+    /// Consumer ID.
+    #[serde(default)]
+    pub consumer_id: Option<String>,
+    /// Target Worker script name.
+    #[serde(default)]
+    pub script: Option<String>,
+    /// Consumer type (`"worker"` or `"http_pull"`).
+    #[serde(rename = "type", default)]
+    pub consumer_type: Option<String>,
+    /// Optional dead-letter queue name.
+    #[serde(default)]
+    pub dead_letter_queue: Option<String>,
+    /// Optional batch/retry settings.
+    #[serde(default)]
+    pub settings: Option<Value>,
+}
+
 /// Cloudflare Queue metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CfQueue {
@@ -209,12 +258,45 @@ impl<'a> StorageClient<'a> {
             .await
     }
 
+    /// `PUT /accounts/{account_id}/storage/kv/namespaces/{namespace_id}/bulk`
+    pub async fn write_kv_bulk(
+        &self,
+        namespace_id: &str,
+        items: &[KvBulkItem],
+    ) -> Result<ResponseEnvelope<Value>> {
+        let acct = self.client.require_account_id()?;
+        self.client
+            .put_json(&format!("accounts/{acct}/storage/kv/namespaces/{namespace_id}/bulk"), &items)
+            .await
+    }
+
+    /// `DELETE /accounts/{account_id}/storage/kv/namespaces/{namespace_id}/bulk`
+    pub async fn delete_kv_bulk(
+        &self,
+        namespace_id: &str,
+        keys: &[&str],
+    ) -> Result<ResponseEnvelope<Value>> {
+        let acct = self.client.require_account_id()?;
+        self.client
+            .delete_with_json(
+                &format!("accounts/{acct}/storage/kv/namespaces/{namespace_id}/bulk"),
+                &keys,
+            )
+            .await
+    }
+
     // ---- R2 ----
 
     /// `GET /accounts/{account_id}/r2/buckets`
     pub async fn list_r2_buckets(&self) -> Result<ResponseEnvelope<R2BucketList>> {
         let acct = self.client.require_account_id()?;
         self.client.get_json(&format!("accounts/{acct}/r2/buckets"), &[]).await
+    }
+
+    /// `GET /accounts/{account_id}/r2/buckets/{bucket_name}`
+    pub async fn get_r2_bucket(&self, bucket_name: &str) -> Result<ResponseEnvelope<R2Bucket>> {
+        let acct = self.client.require_account_id()?;
+        self.client.get_json(&format!("accounts/{acct}/r2/buckets/{bucket_name}"), &[]).await
     }
 
     /// `POST /accounts/{account_id}/r2/buckets`
@@ -245,12 +327,41 @@ impl<'a> StorageClient<'a> {
             .await
     }
 
+    /// `POST /accounts/{account_id}/r2/buckets/{bucket_name}/domains/custom`
+    pub async fn add_r2_custom_domain(
+        &self,
+        bucket_name: &str,
+        domain: &str,
+        zone_id: &str,
+        enabled: bool,
+    ) -> Result<ResponseEnvelope<Value>> {
+        let acct = self.client.require_account_id()?;
+        self.client
+            .post_json(
+                &format!("accounts/{acct}/r2/buckets/{bucket_name}/domains/custom"),
+                &serde_json::json!({
+                    "domain": domain,
+                    "zoneId": zone_id,
+                    "enabled": enabled,
+                }),
+            )
+            .await
+    }
+
     // ---- D1 ----
 
     /// `GET /accounts/{account_id}/d1/database`
     pub async fn list_d1_databases(&self) -> Result<ResponseEnvelope<Vec<D1Database>>> {
         let acct = self.client.require_account_id()?;
-        self.client.get_json(&format!("accounts/{acct}/d1/database"), &[]).await
+        self.list_d1_databases_for_account(acct).await
+    }
+
+    /// `GET /accounts/{account_id}/d1/database` with an explicit account ID.
+    pub async fn list_d1_databases_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<ResponseEnvelope<Vec<D1Database>>> {
+        self.client.get_json(&format!("accounts/{account_id}/d1/database"), &[]).await
     }
 
     /// `POST /accounts/{account_id}/d1/database`
@@ -279,12 +390,30 @@ impl<'a> StorageClient<'a> {
         self.client.post_json(&format!("accounts/{acct}/d1/database/{database_id}/query"), &body).await
     }
 
+    /// `POST /accounts/{account_id}/d1/database/{database_id}/query` (typed [`D1QueryResult`]).
+    pub async fn query_d1_typed(
+        &self,
+        database_id: &str,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<ResponseEnvelope<Vec<D1QueryResult>>> {
+        let acct = self.client.require_account_id()?;
+        let body = serde_json::json!({ "sql": sql, "params": params });
+        self.client.post_json(&format!("accounts/{acct}/d1/database/{database_id}/query"), &body).await
+    }
+
     // ---- Queues ----
 
     /// `GET /accounts/{account_id}/queues`
     pub async fn list_queues(&self) -> Result<ResponseEnvelope<Vec<CfQueue>>> {
         let acct = self.client.require_account_id()?;
         self.client.get_json(&format!("accounts/{acct}/queues"), &[]).await
+    }
+
+    /// `GET /accounts/{account_id}/queues/{queue_id}`
+    pub async fn get_queue(&self, queue_id: &str) -> Result<ResponseEnvelope<CfQueue>> {
+        let acct = self.client.require_account_id()?;
+        self.client.get_json(&format!("accounts/{acct}/queues/{queue_id}"), &[]).await
     }
 
     /// `POST /accounts/{account_id}/queues`
@@ -302,6 +431,49 @@ impl<'a> StorageClient<'a> {
     pub async fn delete_queue(&self, queue_id: &str) -> Result<ResponseEnvelope<Value>> {
         let acct = self.client.require_account_id()?;
         self.client.delete_json(&format!("accounts/{acct}/queues/{queue_id}")).await
+    }
+
+    /// `GET /accounts/{account_id}/queues/{queue_id}/consumers`
+    pub async fn list_queue_consumers(
+        &self,
+        queue_id: &str,
+    ) -> Result<ResponseEnvelope<Vec<QueueConsumer>>> {
+        let acct = self.client.require_account_id()?;
+        self.client
+            .get_json(&format!("accounts/{acct}/queues/{queue_id}/consumers"), &[])
+            .await
+    }
+
+    /// `POST /accounts/{account_id}/queues/{queue_id}/consumers`
+    pub async fn create_queue_consumer(
+        &self,
+        queue_id: &str,
+        script_name: &str,
+        settings: Option<Value>,
+    ) -> Result<ResponseEnvelope<QueueConsumer>> {
+        let acct = self.client.require_account_id()?;
+        let mut body = serde_json::json!({
+            "type": "worker",
+            "script": script_name,
+        });
+        if let Some(s) = settings {
+            body["settings"] = s;
+        }
+        self.client
+            .post_json(&format!("accounts/{acct}/queues/{queue_id}/consumers"), &body)
+            .await
+    }
+
+    /// `DELETE /accounts/{account_id}/queues/{queue_id}/consumers/{consumer_id}`
+    pub async fn delete_queue_consumer(
+        &self,
+        queue_id: &str,
+        consumer_id: &str,
+    ) -> Result<ResponseEnvelope<Value>> {
+        let acct = self.client.require_account_id()?;
+        self.client
+            .delete_json(&format!("accounts/{acct}/queues/{queue_id}/consumers/{consumer_id}"))
+            .await
     }
 
     // ---- Hyperdrive ----

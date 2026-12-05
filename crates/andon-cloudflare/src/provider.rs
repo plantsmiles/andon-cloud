@@ -9,6 +9,9 @@ use crate::custom_hostnames::{
 };
 use crate::dns::{CfDnsRecord, CreateDnsRecordRequest, ListDnsParams};
 use crate::pages::PagesDeployment;
+use crate::workers::{
+    CreateWorkerDeploymentRequest, WorkerDeployment, WorkerDeploymentVersion,
+};
 use crate::{CloudflareClient, PROVIDER_ID};
 use andon_cloud_core::{
     ApplyOutcome, BlastRadius, ChangeOp, CloudError, CloudProvider, CustomDomainProvider,
@@ -20,7 +23,7 @@ use andon_cloud_core::{
     RollbackHandle, TelemetryProvider,
 };
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -109,6 +112,37 @@ fn map_pages_deployment(project: &str, d: PagesDeployment) -> Deployment {
     }
 }
 
+fn map_worker_deployment(script: &str, d: WorkerDeployment) -> Deployment {
+    let version_id = d.versions.first().map(|v| v.version_id.clone());
+    Deployment {
+        id: d.id,
+        project: format!("worker:{script}"),
+        environment: "production".to_string(),
+        status: DeployStatus::Ready,
+        url: None,
+        branch: d.source,
+        commit_sha: version_id,
+        created_at: d.created_on,
+    }
+}
+
+fn parse_event_timestamp(ev: &Value) -> DateTime<Utc> {
+    let candidate = ev.pointer("/$metadata/timestamp").or_else(|| ev.get("timestamp"));
+    match candidate {
+        Some(Value::Number(n)) => {
+            if let Some(ms) = n.as_i64()
+                && let Some(dt) = DateTime::from_timestamp_millis(ms)
+            {
+                return dt;
+            }
+            Utc::now()
+        }
+        Some(Value::String(s)) => DateTime::parse_from_rfc3339(s)
+            .map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc)),
+        _ => Utc::now(),
+    }
+}
+
 fn page_number(req: &PageRequest) -> u32 {
     match req.token {
         Some(PageToken::PageNumber(p)) => p,
@@ -156,6 +190,30 @@ impl CloudProvider for CloudflareClient {
     }
 }
 
+async fn fetch_all_dns_records(
+    client: &CloudflareClient,
+    zone_id: &str,
+) -> Result<Vec<CfDnsRecord>> {
+    let mut existing = Vec::new();
+    let mut page = 1u32;
+    loop {
+        let env = client
+            .dns()
+            .list(
+                zone_id,
+                ListDnsParams { page: Some(page), per_page: Some(500), ..Default::default() },
+            )
+            .await?;
+        let has_next = next_page_token(env.result_info.as_ref()).is_some();
+        existing.extend(env.result);
+        if !has_next || page >= 20 {
+            break;
+        }
+        page += 1;
+    }
+    Ok(existing)
+}
+
 #[async_trait]
 impl DnsProvider for CloudflareClient {
     async fn list_dns_records(&self, zone_id: &str, page: PageRequest) -> Result<Page<DnsRecord>> {
@@ -177,18 +235,23 @@ impl DnsProvider for CloudflareClient {
     }
 
     async fn plan_dns_sync(&self, zone_id: &str, desired: &[DnsRecordInput]) -> Result<PlanDiff> {
-        let existing = self
-            .dns()
-            .list(zone_id, ListDnsParams { per_page: Some(500), ..Default::default() })
-            .await?
-            .result;
+        let existing = fetch_all_dns_records(self, zone_id).await?;
 
-        let mut by_key: HashMap<(String, String), &CfDnsRecord> = HashMap::new();
+        let mut by_key: HashMap<(String, String), Vec<&CfDnsRecord>> = HashMap::new();
         for rec in &existing {
-            by_key.insert(
-                (rec.record_type.to_ascii_uppercase(), rec.name.to_ascii_lowercase()),
-                rec,
-            );
+            by_key
+                .entry((rec.record_type.to_ascii_uppercase(), rec.name.to_ascii_lowercase()))
+                .or_default()
+                .push(rec);
+        }
+        let mut desired_counts: HashMap<(String, String), usize> = HashMap::new();
+        for want in desired {
+            *desired_counts
+                .entry((
+                    want.record_type.as_str().to_ascii_uppercase(),
+                    want.name.to_ascii_lowercase(),
+                ))
+                .or_insert(0) += 1;
         }
 
         let mut plan = PlanDiff::new(PROVIDER_ID, zone_id);
@@ -202,43 +265,46 @@ impl DnsProvider for CloudflareClient {
             let addr = format!("{} {}", want.record_type.as_str(), want.name);
             let after_val = serde_json::to_value(want)?;
 
-            if let Some(cur) = by_key.get(&key) {
-                let same = cur.content == want.content
+            let candidates = by_key.get(&key).map_or(&[][..], Vec::as_slice);
+            if let Some(exact) = candidates.iter().find(|cur| {
+                cur.content == want.content
                     && cur.ttl == desired_ttl
                     && cur.proxied == desired_proxied
-                    && cur.priority == want.priority;
-                if same {
-                    plan.push(PlannedChange {
-                        op: ChangeOp::NoOp,
-                        resource_kind: "dns_record".into(),
-                        resource_name: addr,
-                        existing_id: Some(cur.id.clone()),
-                        blast_radius: BlastRadius::ReadOnly,
-                        summary: "already matches desired state".into(),
-                        before: None,
-                        after: None,
-                    });
+                    && cur.priority == want.priority
+            }) {
+                plan.push(PlannedChange {
+                    op: ChangeOp::NoOp,
+                    resource_kind: "dns_record".into(),
+                    resource_name: addr,
+                    existing_id: Some(exact.id.clone()),
+                    blast_radius: BlastRadius::ReadOnly,
+                    summary: "already matches desired state".into(),
+                    before: None,
+                    after: None,
+                });
+            } else if candidates.len() == 1 && desired_counts.get(&key).copied().unwrap_or(0) == 1 {
+                let cur = candidates[0];
+                let is_apex = !want.name.contains('.') || want.name.matches('.').count() == 1;
+                let risk = if matches!(want.record_type, DnsRecordType::Ns | DnsRecordType::Mx)
+                    || is_apex
+                {
+                    BlastRadius::High
                 } else {
-                    let risk = if matches!(want.record_type, DnsRecordType::Ns | DnsRecordType::Mx)
-                    {
-                        BlastRadius::High
-                    } else {
-                        BlastRadius::Medium
-                    };
-                    plan.push(PlannedChange {
-                        op: ChangeOp::Update,
-                        resource_kind: "dns_record".into(),
-                        resource_name: addr,
-                        existing_id: Some(cur.id.clone()),
-                        blast_radius: risk,
-                        summary: format!(
-                            "content '{}' -> '{}', proxied {} -> {}",
-                            cur.content, want.content, cur.proxied, desired_proxied
-                        ),
-                        before: Some(serde_json::to_value(cur)?),
-                        after: Some(after_val),
-                    });
-                }
+                    BlastRadius::Medium
+                };
+                plan.push(PlannedChange {
+                    op: ChangeOp::Update,
+                    resource_kind: "dns_record".into(),
+                    resource_name: addr,
+                    existing_id: Some(cur.id.clone()),
+                    blast_radius: risk,
+                    summary: format!(
+                        "content '{}' -> '{}', ttl {} -> {}, proxied {} -> {}",
+                        cur.content, want.content, cur.ttl, desired_ttl, cur.proxied, desired_proxied
+                    ),
+                    before: Some(serde_json::to_value(cur)?),
+                    after: Some(after_val),
+                });
             } else {
                 plan.push(PlannedChange {
                     op: ChangeOp::Create,
@@ -261,6 +327,12 @@ impl DnsProvider for CloudflareClient {
     }
 
     async fn apply_dns_plan(&self, zone_id: &str, plan: &PlanDiff) -> Result<ApplyOutcome> {
+        if plan.provider != PROVIDER_ID {
+            return Err(CloudError::InvalidInput(format!(
+                "refusing to apply '{}' plan with '{PROVIDER_ID}' client",
+                plan.provider
+            )));
+        }
         let mut applied = 0usize;
         let mut skipped = 0usize;
         let mut resource_ids = Vec::new();
@@ -451,6 +523,16 @@ impl CustomDomainProvider for CloudflareClient {
 #[async_trait]
 impl DeployProvider for CloudflareClient {
     async fn list_deployments(&self, project: &str, page: PageRequest) -> Result<Page<Deployment>> {
+        if let Some(script) = project.strip_prefix("worker:") {
+            let list = self.workers().list_deployments_typed(script).await?.result;
+            let total = list.deployments.len() as u64;
+            let items = list
+                .deployments
+                .into_iter()
+                .map(|d| map_worker_deployment(script, d))
+                .collect();
+            return Ok(Page { items, next: None, total_count: Some(total) });
+        }
         let env = self
             .pages()
             .list_deployments(project, Some(page_number(&page)), page.per_page)
@@ -470,6 +552,27 @@ impl DeployProvider for CloudflareClient {
         project: &str,
         trigger: &DeploymentTrigger,
     ) -> Result<Deployment> {
+        if let Some(script) = project.strip_prefix("worker:") {
+            let version_id = trigger.git_ref.clone().ok_or_else(|| {
+                CloudError::InvalidInput(
+                    "triggering a Cloudflare Worker deployment requires `git_ref` to hold the target version_id"
+                        .into(),
+                )
+            })?;
+            let created = self
+                .workers()
+                .create_deployment_typed(
+                    script,
+                    &CreateWorkerDeploymentRequest {
+                        strategy: "percentage".into(),
+                        versions: vec![WorkerDeploymentVersion { version_id, percentage: 100.0 }],
+                        annotations: None,
+                    },
+                )
+                .await?
+                .result;
+            return Ok(map_worker_deployment(script, created));
+        }
         let created = self
             .pages()
             .create_deployment(project, trigger.git_ref.as_deref())
@@ -483,6 +586,29 @@ impl DeployProvider for CloudflareClient {
         project: &str,
         deployment_id: &str,
     ) -> Result<RollbackHandle> {
+        if let Some(script) = project.strip_prefix("worker:") {
+            let rolled = self
+                .workers()
+                .create_deployment_typed(
+                    script,
+                    &CreateWorkerDeploymentRequest {
+                        strategy: "percentage".into(),
+                        versions: vec![WorkerDeploymentVersion {
+                            version_id: deployment_id.to_string(),
+                            percentage: 100.0,
+                        }],
+                        annotations: Some(json!({ "workers/message": "andon-cloud rollback" })),
+                    },
+                )
+                .await?
+                .result;
+            return Ok(RollbackHandle {
+                provider: PROVIDER_ID.into(),
+                target: project.into(),
+                previous_id: rolled.id,
+                description: format!("Rolled Worker {script} back to version {deployment_id}"),
+            });
+        }
         let rolled = self.pages().rollback_deployment(project, deployment_id).await?.result;
         Ok(RollbackHandle {
             provider: PROVIDER_ID.into(),
@@ -496,6 +622,36 @@ impl DeployProvider for CloudflareClient {
 #[async_trait]
 impl EnvSecretProvider for CloudflareClient {
     async fn list_env_vars(&self, project: &str, scope: &EnvScope) -> Result<Vec<EnvVar>> {
+        if let Some(pages_project) = project.strip_prefix("pages:") {
+            let proj = self.pages().get_project(pages_project).await?.result;
+            let env_key = match scope {
+                EnvScope::Production => "production",
+                _ => "preview",
+            };
+            let mut vars = Vec::new();
+            if let Some(obj) = proj
+                .deployment_configs
+                .as_ref()
+                .and_then(|c| c.get(env_key))
+                .and_then(|e| e.get("env_vars"))
+                .and_then(Value::as_object)
+            {
+                for (k, v) in obj {
+                    let is_secret = v
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t != "plain_text");
+                    let plain_value = if is_secret {
+                        None
+                    } else {
+                        v.get("value").and_then(Value::as_str).map(String::from)
+                    };
+                    vars.push(EnvVar { key: k.clone(), scope: scope.clone(), is_secret, plain_value });
+                }
+            }
+            vars.sort_by(|a, b| a.key.cmp(&b.key));
+            return Ok(vars);
+        }
         let secrets = self.workers().list_secrets(project).await?.result;
         Ok(secrets
             .into_iter()
@@ -509,6 +665,49 @@ impl EnvSecretProvider for CloudflareClient {
     }
 
     async fn plan_env_sync(&self, project: &str, desired: &[EnvVarInput]) -> Result<PlanDiff> {
+        let mut plan = PlanDiff::new(PROVIDER_ID, project);
+        if let Some(pages_project) = project.strip_prefix("pages:") {
+            let proj = self.pages().get_project(pages_project).await?.result;
+            for want in desired {
+                let env_key = match want.scope {
+                    EnvScope::Production => "production",
+                    _ => "preview",
+                };
+                let existing = proj
+                    .deployment_configs
+                    .as_ref()
+                    .and_then(|c| c.get(env_key))
+                    .and_then(|e| e.get("env_vars"))
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&want.key));
+                let is_update = existing.is_some();
+                let risk = match want.scope {
+                    EnvScope::Production => BlastRadius::High,
+                    _ => BlastRadius::Low,
+                };
+                plan.push(PlannedChange {
+                    op: if is_update { ChangeOp::Update } else { ChangeOp::Create },
+                    resource_kind: "pages_env_var".into(),
+                    resource_name: format!("{} ({})", want.key, env_key),
+                    existing_id: if is_update { Some(want.key.clone()) } else { None },
+                    blast_radius: risk,
+                    summary: if is_update {
+                        format!("update Pages env var '{}' [REDACTED]", want.key)
+                    } else {
+                        format!("add Pages env var '{}' [REDACTED]", want.key)
+                    },
+                    before: None,
+                    after: Some(json!({
+                        "key": want.key,
+                        "scope": env_key,
+                        "is_secret": want.is_secret,
+                        "value": "[REDACTED]"
+                    })),
+                });
+            }
+            return Ok(plan);
+        }
+
         let existing: HashMap<String, ()> = self
             .workers()
             .list_secrets(project)
@@ -518,7 +717,6 @@ impl EnvSecretProvider for CloudflareClient {
             .map(|s| (s.name, ()))
             .collect();
 
-        let mut plan = PlanDiff::new(PROVIDER_ID, project);
         for want in desired {
             let is_update = existing.contains_key(&want.key);
             let risk = match want.scope {
@@ -550,6 +748,46 @@ impl EnvSecretProvider for CloudflareClient {
     }
 
     async fn apply_env_sync(&self, project: &str, desired: &[EnvVarInput]) -> Result<ApplyOutcome> {
+        if let Some(pages_project) = project.strip_prefix("pages:") {
+            let mut prod_vars = serde_json::Map::new();
+            let mut prev_vars = serde_json::Map::new();
+            let mut resource_ids = Vec::new();
+            for want in desired {
+                let entry = json!({
+                    "type": if want.is_secret { "secret_text" } else { "plain_text" },
+                    "value": want.value.expose_secret(),
+                });
+                match want.scope {
+                    EnvScope::Production => {
+                        prod_vars.insert(want.key.clone(), entry);
+                    }
+                    _ => {
+                        prev_vars.insert(want.key.clone(), entry);
+                    }
+                }
+                resource_ids.push(want.key.clone());
+            }
+            let mut configs = serde_json::Map::new();
+            if !prod_vars.is_empty() {
+                configs.insert("production".into(), json!({ "env_vars": prod_vars }));
+            }
+            if !prev_vars.is_empty() {
+                configs.insert("preview".into(), json!({ "env_vars": prev_vars }));
+            }
+            if !configs.is_empty() {
+                self.pages()
+                    .update_project(pages_project, &json!({ "deployment_configs": configs }))
+                    .await?;
+            }
+            return Ok(ApplyOutcome {
+                provider: PROVIDER_ID.into(),
+                target: project.into(),
+                applied: resource_ids.len(),
+                skipped: 0,
+                resource_ids,
+                rollbacks: Vec::new(),
+            });
+        }
         let mut applied = 0usize;
         let mut resource_ids = Vec::new();
         for want in desired {
@@ -604,6 +842,7 @@ impl TelemetryProvider for CloudflareClient {
                 .or_else(|| ev.pointer("/$workers/outcome").and_then(Value::as_str))
                 .unwrap_or("Cloudflare Worker invocation error")
                 .to_string();
+            let ts = parse_event_timestamp(&ev);
             issues.push(ErrorIssue {
                 id,
                 provider: PROVIDER_ID.into(),
@@ -615,7 +854,7 @@ impl TelemetryProvider for CloudflareClient {
                 culprit: Some(project.to_string()),
                 url: None,
                 first_seen: None,
-                last_seen: Some(Utc::now()),
+                last_seen: Some(ts),
             });
         }
         Ok(issues)
@@ -646,6 +885,7 @@ impl TelemetryProvider for CloudflareClient {
             .into_iter()
             .take(limit as usize)
             .map(|ev| {
+                let ts = parse_event_timestamp(&ev);
                 let level = match ev.pointer("/$metadata/level").and_then(Value::as_str) {
                     Some("error") => LogLevel::Error,
                     Some("warn") => LogLevel::Warn,
@@ -658,7 +898,7 @@ impl TelemetryProvider for CloudflareClient {
                     .unwrap_or("")
                     .to_string();
                 LogEntry {
-                    timestamp: Utc::now(),
+                    timestamp: ts,
                     level,
                     service: service.to_string(),
                     message,
@@ -669,26 +909,45 @@ impl TelemetryProvider for CloudflareClient {
     }
 
     async fn list_quotas(&self, scope: &str) -> Result<Vec<QuotaUsage>> {
-        let ch = self
-            .custom_hostnames()
-            .list(scope, ListCustomHostnamesParams { per_page: Some(1), ..Default::default() })
-            .await?;
-        let used = ch.result_info.and_then(|i| i.total_count).unwrap_or(0);
+        let zone = if scope.trim().is_empty() { self.default_zone_id() } else { Some(scope) };
+        if let Some(zone_id) = zone {
+            let ch = self
+                .custom_hostnames()
+                .list(zone_id, ListCustomHostnamesParams { per_page: Some(1), ..Default::default() })
+                .await?;
+            let used = ch.result_info.and_then(|i| i.total_count).unwrap_or(0);
+            return Ok(vec![QuotaUsage {
+                provider: PROVIDER_ID.into(),
+                resource: "custom_hostnames".into(),
+                scope: zone_id.into(),
+                used,
+                limit: Some(100),
+                unit: "hostnames".into(),
+            }]);
+        }
+        let acct = self.require_account_id()?;
+        let scripts = self.workers().list_scripts().await?.result;
         Ok(vec![QuotaUsage {
             provider: PROVIDER_ID.into(),
-            resource: "custom_hostnames".into(),
-            scope: scope.into(),
-            used,
-            limit: Some(100),
-            unit: "hostnames".into(),
+            resource: "workers_scripts".into(),
+            scope: acct.into(),
+            used: scripts.len() as u64,
+            limit: None,
+            unit: "scripts".into(),
         }])
     }
 }
 
 #[async_trait]
 impl DatabaseProvider for CloudflareClient {
-    async fn list_databases(&self, _scope: &str) -> Result<Vec<DatabaseInstance>> {
-        let dbs = self.storage().list_d1_databases().await?.result;
+    async fn list_databases(&self, scope: &str) -> Result<Vec<DatabaseInstance>> {
+        let dbs = if let Some(acct) = self.account_id() {
+            self.storage().list_d1_databases_for_account(acct).await?.result
+        } else if !scope.trim().is_empty() {
+            self.storage().list_d1_databases_for_account(scope).await?.result
+        } else {
+            self.storage().list_d1_databases().await?.result
+        };
         Ok(dbs
             .into_iter()
             .map(|d| DatabaseInstance {

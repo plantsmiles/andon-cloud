@@ -289,6 +289,64 @@ impl CloudflareClient {
         envelope::decode_envelope(resp, path).await
     }
 
+    /// Execute a `PUT` with a `multipart/form-data` payload built via `make_form`.
+    ///
+    /// Taking a closure lets [`HttpTransport`] rebuild the multipart stream cleanly if a
+    /// transient `429` or `5xx` triggers a retry.
+    pub async fn put_multipart<T, F>(&self, path: &str, make_form: F) -> Result<ResponseEnvelope<T>>
+    where
+        T: DeserializeOwned,
+        F: FnMut() -> Result<reqwest::multipart::Form>,
+    {
+        self.send_multipart(Method::PUT, path, make_form).await
+    }
+
+    /// Execute a `PATCH` with a `multipart/form-data` payload built via `make_form`.
+    pub async fn patch_multipart<T, F>(&self, path: &str, make_form: F) -> Result<ResponseEnvelope<T>>
+    where
+        T: DeserializeOwned,
+        F: FnMut() -> Result<reqwest::multipart::Form>,
+    {
+        self.send_multipart(Method::PATCH, path, make_form).await
+    }
+
+    async fn send_multipart<T, F>(
+        &self,
+        method: Method,
+        path: &str,
+        mut make_form: F,
+    ) -> Result<ResponseEnvelope<T>>
+    where
+        T: DeserializeOwned,
+        F: FnMut() -> Result<reqwest::multipart::Form>,
+    {
+        let url = self.build_url(path, &[])?;
+        let mut first = Some(make_form()?);
+        let mut build_err: Option<CloudError> = None;
+        let resp = self
+            .transport
+            .execute(PROVIDER_ID, method.clone(), false, |c| {
+                let form = if let Some(f) = first.take() {
+                    Some(f)
+                } else {
+                    match make_form() {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            build_err = Some(e);
+                            None
+                        }
+                    }
+                };
+                let req = self.auth.apply(c.request(method.clone(), url.clone()));
+                if let Some(f) = form { req.multipart(f) } else { req }
+            })
+            .await?;
+        if let Some(err) = build_err {
+            return Err(err);
+        }
+        envelope::decode_envelope(resp, path).await
+    }
+
     /// Execute a `PATCH` with a JSON body against any Cloudflare v4 path.
     pub async fn patch_json<B: Serialize + Sync, T: DeserializeOwned>(
         &self,

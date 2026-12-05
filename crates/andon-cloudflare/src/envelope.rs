@@ -182,7 +182,7 @@ fn map_cf_errors(
     if status == StatusCode::TOO_MANY_REQUESTS || code == Some(971) {
         return CloudError::RateLimited { provider: PROVIDER_ID, retry_after, message };
     }
-    if low.contains("quota") || low.contains("exceeded") || matches!(code, Some(1406 | 1417 | 10021)) {
+    if low.contains("quota") || low.contains("exceeded") || matches!(code, Some(1417 | 10021)) {
         return CloudError::QuotaExceeded {
             provider: PROVIDER_ID,
             quota: resource_hint.to_string(),
