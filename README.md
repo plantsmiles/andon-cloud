@@ -2,7 +2,7 @@
 
 **Best-in-class, provider-agnostic Rust SDKs for modern cloud & developer infrastructure — with native `L1` plan-and-approve diffs, zero-leak secret handling, and automatic retry/rate-limit resilience.**
 
-Built in Rust 2024 (`#![forbid(unsafe_code)]`, `rustls`, zero OpenSSL dependency) as a modular Cargo workspace: pull in the standalone provider crate you need, or program against the unified `andon-cloud-core` traits so Cloudflare, Railway, Vercel, Neon, Supabase, PostHog, Sentry, Fly.io, Render, and AWS slip cleanly behind one abstraction.
+Built in Rust 2024 (`#![forbid(unsafe_code)]`, `rustls`, zero OpenSSL dependency) as a modular Cargo workspace: pull in the standalone provider crate you need, or program against the unified `andon-cloud-core` traits so Cloudflare, exe.dev, Hostinger, Railway, Vercel, Neon, Supabase, PostHog, Sentry, Fly.io, Render, and AWS slip cleanly behind one abstraction.
 
 ```
                    ┌──────────────────────────────────────────────┐
@@ -15,10 +15,11 @@ Built in Rust 2024 (`#![forbid(unsafe_code)]`, `rustls`, zero OpenSSL dependency
                                           │
       ┌───────────────┬───────────────────┼───────────────────┬──────────────┐
       ▼               ▼                   ▼                   ▼              ▼
-andon-cloudflare  andon-railway     andon-vercel        andon-neon     andon-posthog
-  (Full v4 API)    (GraphQL API)     (REST v9/v13)    andon-supabase    andon-sentry
-                                                        andon-fly        andon-aws
-                                                       andon-render
+andon-cloudflare  andon-exedev      andon-hostinger     andon-railway  andon-vercel
+  (Full v4 API)  (HTTPS /exec VM)  (Domains/DNS/VPS)    andon-neon     andon-supabase
+                                                        andon-fly      andon-posthog
+                                                        andon-render   andon-sentry
+                                                                       andon-aws
 ```
 
 ## Design Guarantees
@@ -34,7 +35,9 @@ andon-cloudflare  andon-railway     andon-vercel        andon-neon     andon-pos
 | Crate | Coverage | Abstract Traits Implemented |
 |---|---|---|
 | [`andon-cloud-core`](crates/andon-cloud-core) | Shared traits, `PlanDiff`, `SecretString`, `HttpTransport`, pagination, `CloudError` | Core definitions |
-| [`andon-cloudflare`](crates/andon-cloudflare) | Full Cloudflare v4 API: Zones, DNS, DNSSEC, Custom Hostnames (SSL for SaaS), Workers, Routes, Crons, Secrets, KV, R2, D1, Queues, Hyperdrive, Durable Objects, Pages, WAF/Rulesets, Turnstile, Zero Trust, Accounts, Quotas, Email Routing, AI Gateway, Vectorize + raw v4 client | `DnsProvider`, `CustomDomainProvider`, `DeployProvider`, `EnvSecretProvider`, `TelemetryProvider`, `DatabaseProvider` |
+| [`andon-cloudflare`](crates/andon-cloudflare) | Full Cloudflare v4 API: Zones, DNS, DNSSEC, Custom Hostnames (SSL for SaaS), Workers (multipart ES modules + bindings, Custom Domains, Routes, Crons, Secrets, Tail, Deployments), KV, R2, D1, Queues, Hyperdrive, Durable Objects, Pages, WAF/Rulesets, Turnstile, Zero Trust, Accounts, Quotas, Email Routing, AI Gateway, Vectorize + raw v4 client | `DnsProvider`, `CustomDomainProvider`, `DeployProvider`, `EnvSecretProvider`, `TelemetryProvider`, `DatabaseProvider` |
+| [`andon-exedev`](crates/andon-exedev) | exe.dev unified `POST /exec` control plane: persistent VM lifecycle (`new`/`ls`/`rm`/`restart`/`cp`/`rename`), custom domains & HTTPS sharing, remote `ssh` exec, `.env` secret sync, journald logs | `CustomDomainProvider`, `DeployProvider`, `EnvSecretProvider`, `TelemetryProvider` |
+| [`andon-hostinger`](crates/andon-hostinger) | Hostinger Public REST API (`/api/domains/v1`, `/api/dns/v1`, `/api/vps/v1`, `/api/billing/v1`): Domain portfolio, DNS zone CRUD/validate/snapshots, VPS lifecycle/metrics/backups/snapshots, SSH keys, Firewalls, Docker Manager, Billing | `DnsProvider`, `DeployProvider`, `TelemetryProvider` |
 | [`andon-railway`](crates/andon-railway) | Railway GraphQL v2 API: projects, services, deployments, rollbacks, variables, deployment logs | `DeployProvider`, `EnvSecretProvider`, `TelemetryProvider` |
 | [`andon-vercel`](crates/andon-vercel) | Vercel REST v9/v13 API: projects, deployments, rollbacks, domains, DNS, env vars | `DnsProvider`, `CustomDomainProvider`, `DeployProvider`, `EnvSecretProvider` |
 | [`andon-neon`](crates/andon-neon) | Neon Serverless Postgres API v2: projects, branches, databases | `DatabaseProvider` |

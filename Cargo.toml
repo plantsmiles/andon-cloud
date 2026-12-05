@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/andon-cloud-core",
     "crates/andon-cloudflare",
+    "crates/andon-exedev",
+    "crates/andon-hostinger",
     "crates/andon-railway",
     "crates/andon-vercel",
     "crates/andon-neon",
